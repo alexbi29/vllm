@@ -878,8 +878,10 @@ class WhisperForConditionalGeneration(
                 "Language must be specified when creating the Whisper prompt"
             )
 
+        # Match tokenizer.get_prompt_ids() in transformers: exactly one space
+        # after <|startofprev|>, whatever whitespace the request carried.
         decoder_text = (
-            f"<|startofprev|> {request_prompt}" if request_prompt else ""
+            f"<|startofprev|> {request_prompt.strip()}" if request_prompt else ""
         ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
 
         return ExplicitEncoderDecoderPrompt(
