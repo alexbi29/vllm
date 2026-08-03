@@ -284,7 +284,12 @@ def _compute_local_logits_stats_kernel(
             other=float("-inf"),
         ).to(tl.float32)
         value, idx = tl.max(target_logits, axis=0, return_indices=True)
-        token_id = block_idx * BLOCK_SIZE + idx
+        # Out-of-vocab tail lanes are loaded as -inf. If the in-vocab lanes are
+        # all non-finite, the reduction can settle on a tail lane and yield
+        # token_id >= vocab_size. Clamp to provide an addressable in-vocabulary
+        # fallback; this neither chooses a semantically correct token nor fixes
+        # the source of non-finite logits.
+        token_id = tl.minimum(block_idx * BLOCK_SIZE + idx, vocab_size - 1)
         tl.store(
             target_local_argmax_ptr
             + logit_idx * target_local_argmax_stride
@@ -1101,7 +1106,9 @@ def _resample_kernel(
             vocab_size,
             USE_FP64=USE_FP64,
         )
-    tl.store(local_argmax_ptr, block_idx * BLOCK_SIZE + idx)
+    # As in the stats kernel, bound the fallback for a non-finite tile.
+    token_id = tl.minimum(block_idx * BLOCK_SIZE + idx, vocab_size - 1)
+    tl.store(local_argmax_ptr, token_id)
     tl.store(residual_max_ptr, tl.where(residual_empty, float("-inf"), value))
     tl.store(target_max_ptr, tl.where(residual_empty, value, float("-inf")))
 
