@@ -170,6 +170,7 @@ def _count_expert_num_tokens(
     topk_ids_ptr,
     expert_num_tokens_ptr,
     num_experts,
+    num_global_experts,
     topk_numel,
     expert_map,
     BLOCK_E: tl.constexpr,
@@ -179,7 +180,8 @@ def _count_expert_num_tokens(
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     ids = tl.load(topk_ids_ptr + offsets, offsets < topk_numel, -1)
     if expert_map is not None:
-        ids = tl.load(expert_map + ids, ids >= 0, -1)
+        in_range = (ids >= 0) & (ids < num_global_experts)
+        ids = tl.load(expert_map + ids, in_range, -1)
 
     valid = (ids >= 0) & (ids < num_experts)
     counts = tl.histogram(ids.to(tl.int32), BLOCK_E, mask=valid)
@@ -223,6 +225,7 @@ def count_expert_num_tokens(
         topk_ids,
         expert_num_tokens,
         num_local_experts,
+        expert_map.numel() if expert_map is not None else 0,
         n,
         expert_map,
         BLOCK_E=triton.next_power_of_2(num_local_experts),
@@ -776,6 +779,7 @@ def _swiglu_limit_pad_aware_kernel(
     input_row_stride,
     num_tokens,
     swiglu_limit,
+    num_experts,
     HAS_LIMIT: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -791,12 +795,23 @@ def _swiglu_limit_pad_aware_kernel(
         expert_id = tl.load(topk_ids_ptr + row)
         should_compute = expert_id != -1
         if HAS_EXPERT_MAP:
+            # expert_id is data, not a loop bound: it is read from topk_ids,
+            # which the routers allocate with torch.empty and, on the padded
+            # rows of a CUDA-graph batch, do not always overwrite. Such a slot
+            # can hold an arbitrary positive value (in practice the bit pattern
+            # of whatever float tensor previously owned the allocation), so
+            # masking on `expert_id >= 0` alone let it gather past the end of
+            # expert_map -- a Warp MMU fault that takes down every TP rank.
+            # Bound the row offset as well; out-of-range ids fall out as
+            # not-computed, so a producer bug degrades one token slot instead
+            # of killing the engine.
+            in_range = (expert_id >= 0) & (expert_id < num_experts)
             local_expert_id = tl.load(
                 expert_map_ptr + expert_id,
-                mask=expert_id >= 0,
+                mask=in_range,
                 other=-1,
             )
-            should_compute = should_compute & (local_expert_id != -1)
+            should_compute = should_compute & in_range & (local_expert_id != -1)
 
         if should_compute:
             gate_offsets = row.to(tl.int64) * input_row_stride + column_tile
@@ -845,6 +860,7 @@ def _swiglu_limit_pad_aware(
         gate_up_size,
         num_tokens,
         swiglu_limit,
+        expert_map.numel() if expert_map is not None else 0,
         HAS_LIMIT=swiglu_limit > 0,
         HAS_EXPERT_MAP=expert_map is not None,
         BLOCK_SIZE=BLOCK_SIZE,
