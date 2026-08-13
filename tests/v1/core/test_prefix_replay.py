@@ -475,8 +475,9 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
     }
     swa_blocks = manager.get_block_ids(request.request_id)[SWA]
     assert any(bid and bid not in hit_ids for bid in swa_blocks[: local // BLOCK_SIZE])
-    zeroed = set(out.new_block_ids_to_zero or ())
+    zeroed_by_group = out.new_block_ids_to_zero or []
     for group_id, blocks in enumerate(manager.get_block_ids(request.request_id)):
+        zeroed = set(zeroed_by_group[group_id]) if zeroed_by_group else set()
         new_ids = set(blocks) - hit_ids - {0}
         assert new_ids
         if is_async and (group_id == FULL or loads_window):
