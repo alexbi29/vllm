@@ -4,6 +4,7 @@
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
+from types import SimpleNamespace
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -34,6 +35,31 @@ from vllm.config.utils import (
 from vllm.engine.arg_utils import get_kwargs
 
 # Helpers
+
+
+def test_gemma4_compact_kv_reaches_text_model_and_compilation_cache():
+    from transformers import Gemma4Config
+
+    from vllm.config.model import ModelConfig
+    from vllm.model_executor.models.config import Gemma4Config as ModelVerifier
+
+    # Hashing needs config fields, not checkpoint loading or a device.
+    config = object.__new__(ModelConfig)
+    parent = Gemma4Config()
+    config.hf_config = parent.text_config
+    config.multimodal_config = None
+    standard = config.compute_hash()
+    parent.gemma4_compact_kv = True
+    wrapper = SimpleNamespace(
+        hf_config=parent,
+        hf_text_config=parent.text_config,
+        model_arch_config=SimpleNamespace(total_num_hidden_layers=0),
+    )
+    ModelVerifier.verify_and_update_config(
+        SimpleNamespace(model_config=wrapper)  # type: ignore[arg-type]
+    )
+    assert config.hf_config.gemma4_compact_kv is True
+    assert config.compute_hash() != standard
 
 
 def endswith_fqname(obj, suffix: str) -> bool:
