@@ -14,6 +14,7 @@ from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.attention.backends.gemma4_compact import share_compact_kv_with_draft
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -94,10 +95,15 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         draft model has no quantization config, so its K/V scales otherwise
         remain at the default 1.0 while it reads the target's calibrated FP8
         cache."""
+        target_config = self.vllm_config.model_config.hf_config
         layers = self.vllm_config.compilation_config.static_forward_context
         for layer in model.model.layers:
             attn = layer.self_attn.attn
-            _copy_target_kv_scales(attn, layers[attn.kv_sharing_target_layer_name])
+            target_name = attn.kv_sharing_target_layer_name
+            target = layers[target_name]
+            _copy_target_kv_scales(attn, target)
+            if getattr(target_config, "gemma4_compact_kv", False):
+                share_compact_kv_with_draft(attn, target, target_name)
 
     def _share_embeddings(
         self,
