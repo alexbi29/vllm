@@ -352,6 +352,8 @@ class Worker(WorkerBase):
         if aux_connector is not None:
             aux_connector.flush()
 
+        if level == 2:
+            self._check_mxfp4_weight_access()
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -410,6 +412,8 @@ class Worker(WorkerBase):
             loader.on_wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
+        if "weights" in tags:
+            self._check_mxfp4_weight_access()
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
         # Outside the allocator pool, like in sleep.
@@ -443,10 +447,18 @@ class Worker(WorkerBase):
     def compute_weight_checksums(
         self, model: WeightCheckerModel = "target"
     ) -> dict[str, str]:
+        self._check_mxfp4_weight_access()
         return compute_worker_weight_checksums(self, model)
 
     def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        self._check_mxfp4_weight_access()
         reset_worker_weights(self, model)
+
+    def _check_mxfp4_weight_access(self) -> None:
+        if self.vllm_config.kernel_config.mxfp4_scale_compression:
+            raise RuntimeError(
+                "Weight mutation/checksums are unsupported with MXFP4 scale compression"
+            )
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
@@ -797,6 +809,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        self._check_mxfp4_weight_access()
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1813,6 +1826,7 @@ class Worker(WorkerBase):
         pattern: str | None = None,
         max_size: int | None = None,
     ) -> None:
+        self._check_mxfp4_weight_access()
         from vllm.model_executor.model_loader import ShardedStateLoader
 
         ShardedStateLoader.save_model(
@@ -1823,6 +1837,7 @@ class Worker(WorkerBase):
         )
 
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
+        self._check_mxfp4_weight_access()
         TensorizerLoader.save_model(
             self.get_model(),
             tensorizer_config=tensorizer_config,
@@ -1945,6 +1960,7 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        self._check_mxfp4_weight_access()
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         self._drop_staging()
@@ -2014,6 +2030,7 @@ class Worker(WorkerBase):
                 global worker rank across data parallel replicas.
 
         """
+        self._check_mxfp4_weight_access()
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
