@@ -65,6 +65,8 @@ def reload_weights(
             processed into kernel format (repacking, renaming, etc.)
 
     """
+    if vllm_config.kernel_config.mxfp4_scale_compression:
+        raise RuntimeError("Weight reload is unsupported with MXFP4 scale compression")
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
             module.validate_weight_reload()
