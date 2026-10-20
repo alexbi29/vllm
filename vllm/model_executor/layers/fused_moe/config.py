@@ -1387,6 +1387,10 @@ class FusedMoEConfig:
     # Monolithic routing must expose its selected logical expert IDs.
     require_routing_replay_capture: bool = False
     shared_expert_prefix: str | None = None
+    # Canonicalize routed token order inside Marlin expert regions before the
+    # kernel. Only DeepSeek-V4 on SM120 is qualified with it; other Marlin
+    # models keep the upstream layout.
+    canonicalize_marlin_token_order: bool = False
 
     # When True, the MoE skips its final cross-rank all-reduce (and the separate
     # shared-expert reduce), returning the partial per-rank sum. The caller is
