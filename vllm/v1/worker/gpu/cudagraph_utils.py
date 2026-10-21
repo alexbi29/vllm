@@ -308,6 +308,18 @@ class CudaGraphManager:
         decode_mode = self.cudagraph_mode.decode_mode()
         mixed_mode = self.cudagraph_mode.mixed_mode()
         separate_decode_routine = self.cudagraph_mode.separate_routine()
+        max_gdn_recoverssm_tokens: int | None = None
+        model_config = getattr(self.vllm_config, "model_config", None)
+        if getattr(
+            self.vllm_config.cache_config, "use_recoverssm", False
+        ) and getattr(model_config, "architecture", None) in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpMTP",
+        ):
+            max_gdn_recoverssm_tokens = (
+                self.max_num_reqs * self.vllm_config.uniform_decode_query_len
+            )
 
         decode_descs: list[BatchExecutionDescriptor] = []
         token_keyed_descs: list[BatchExecutionDescriptor] = []
@@ -360,7 +372,12 @@ class CudaGraphManager:
         for num_tokens, num_active_loras in product(
             prefill_sizes, self.lora_capture_cases
         ):
-            if mixed_mode:
+            # Qwen4Exp GDN RecoverSSM cannot capture a dummy query wider than its
+            # verify workspace; KDA RecoverSSM keeps every mixed graph (#67903).
+            if mixed_mode and (
+                max_gdn_recoverssm_tokens is None
+                or num_tokens <= max_gdn_recoverssm_tokens
+            ):
                 # for PIECEWISE graphs there is no limit on requests when replaying
                 # i.e. no request padding is needed, so we leave it as None.
                 # For breakable PW graphs, break-point kernels read the real batch
@@ -1172,6 +1189,11 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     torch.accelerator.synchronize()
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
+    # A PIECEWISE profiling capture records its RecoverSSM step (only FULL
+    # captures skip it), and that step's commit contexts reference the
+    # profiling KV cache.
+    if (recoverssm := getattr(runner.model_state, "recoverssm", None)) is not None:
+        recoverssm.reset()
     if hasattr(runner, "kv_caches"):
         runner.kv_caches.clear()
     if hasattr(runner, "attn_groups"):
