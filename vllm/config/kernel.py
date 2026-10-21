@@ -340,6 +340,13 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    nvfp4_scale_compression: bool = False
+    """Losslessly compress Qwen4Exp routed NVFP4 scales on SM120.
+
+    Requires synchronous TP1 FlashInfer CUTLASS; draft experts stay unchanged.
+    Weight mutation, export, sleep and overlapping execution are unsupported.
+    """
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -576,6 +583,13 @@ class KernelConfig:
 
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)
+        if self.nvfp4_scale_compression:
+            from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+                validate_nvfp4_scale_compression,
+            )
+
+            validate_nvfp4_scale_compression(vllm_config)
+
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures

@@ -363,6 +363,7 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        self._check_nvfp4_weight_access()
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -421,6 +422,7 @@ class Worker(WorkerBase):
             loader.on_wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
+        self._check_nvfp4_weight_access()
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
         # Outside the allocator pool, like in sleep.
@@ -452,12 +454,21 @@ class Worker(WorkerBase):
         return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
 
     def compute_weight_checksums(self) -> dict[str, str]:
+        self._check_nvfp4_weight_access()
         prefix = self._weight_checksum_prefix()
         digests = compute_tensor_digests(self.model_runner.get_model())
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
+        self._check_nvfp4_weight_access()
         zero_weights(self.model_runner.get_model())
+
+    def _check_nvfp4_weight_access(self) -> None:
+        if self.vllm_config.kernel_config.nvfp4_scale_compression:
+            raise RuntimeError(
+                "Weight mutation/checksums/export are unsupported with "
+                "NVFP4 scale compression"
+            )
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (
@@ -729,6 +740,7 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        self._check_nvfp4_weight_access()
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -1731,6 +1743,7 @@ class Worker(WorkerBase):
         pattern: str | None = None,
         max_size: int | None = None,
     ) -> None:
+        self._check_nvfp4_weight_access()
         from vllm.model_executor.model_loader import ShardedStateLoader
 
         ShardedStateLoader.save_model(
@@ -1741,6 +1754,7 @@ class Worker(WorkerBase):
         )
 
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
+        self._check_nvfp4_weight_access()
         TensorizerLoader.save_model(
             self.get_model(),
             tensorizer_config=tensorizer_config,
@@ -1787,6 +1801,7 @@ class Worker(WorkerBase):
         the configured weight transfer engine. The worker only tracks that a
         session is active.
         """
+        self._check_nvfp4_weight_access()
         with set_current_vllm_config(self.vllm_config):
             self._start_weight_update()
 
@@ -1866,6 +1881,7 @@ class Worker(WorkerBase):
                 global worker rank across data parallel replicas.
 
         """
+        self._check_nvfp4_weight_access()
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
