@@ -1284,6 +1284,50 @@ def test_maybe_use_skinny_gemm(
     assert getattr(layer, "use_skinny_gemm", False) is expected
 
 
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
+def test_qwen4_exp_sm120_selected_shapes_replay(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    _require_capability_and_cute((12, 0))
+    torch.manual_seed(42 + num_tokens)
+    storage = torch.randn(num_tokens, k + 16, device="cuda", dtype=torch.bfloat16)
+    x = storage[:, 8 : k + 8]
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    shape_dynamic_skinny_gemm = qwen4_exp_gemm.shape_dynamic_skinny_gemm
+    shape_dynamic_skinny_gemm(x, weight, config)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = torch.ops.vllm.qwen4_exp_low_latency_gemm(x, weight)
+    torch.cuda.current_stream().wait_stream(stream)
+    for _ in range(3):
+        x.copy_(torch.randn_like(x))
+        graph.replay()
+        allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            reference = torch.nn.functional.linear(x.float(), weight.float())
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+        # Torch's BF16 reduced-precision reduction is not an FP32 reference.
+        torch.testing.assert_close(output.float(), reference, rtol=4e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("num_tokens", [3, 17])
+def test_qwen4_exp_sm120_unmeasured_rows_keep_torch(num_tokens: int) -> None:
+    _require_capability_and_cute((12, 0))
+    x = torch.randn(num_tokens, 2560, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(96, 2560, device="cuda", dtype=torch.bfloat16)
+    output = torch.ops.vllm.qwen4_exp_low_latency_gemm(x, weight)
+    torch.testing.assert_close(
+        output, torch.nn.functional.linear(x, weight), rtol=0, atol=0
+    )
+
+
 def test_glm52_q_b_nonpacked_single_row_falls_back() -> None:
     _require_sm103_and_cute()
     spec = glm52_gemm.GLM52_Q_B_PROJECTION
