@@ -932,15 +932,36 @@ class Qwen4ExpForCausalLM(
         )
 
     @classmethod
+    def _uses_gdn_recoverssm(cls, vllm_config: VllmConfig) -> bool:
+        """One predicate for the replay record's shape AND dtype (they must
+        agree for the MambaSpec)."""
+        num_spec = (
+            vllm_config.speculative_config.num_speculative_tokens
+            if vllm_config.speculative_config
+            else 0
+        )
+        from vllm.model_executor.layers.mamba.recoverssm_utils import uses_recoverssm
+
+        return uses_recoverssm(vllm_config.cache_config, num_spec or 0)
+
+    @classmethod
     def get_gdn_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-            vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+        cache_config = vllm_config.cache_config
+        use_recoverssm = cls._uses_gdn_recoverssm(vllm_config)
+        dtypes: tuple[torch.dtype, ...] = (
+            MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+                vllm_config.model_config.dtype,
+                cache_config.mamba_cache_dtype,
+                cache_config.mamba_ssm_cache_dtype,
+                # RecoverSSM keeps a replay record instead of ReplaySSM rings.
+                cache_config.use_replayssm and not use_recoverssm,
+            )
         )
+        if use_recoverssm:  # replay record, fp32
+            dtypes = (*dtypes, torch.float32)
+        return dtypes
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(
@@ -955,7 +976,8 @@ class Qwen4ExpForCausalLM(
             else 0
         )
         cache_config = vllm_config.cache_config
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+        use_recoverssm = cls._uses_gdn_recoverssm(vllm_config)
+        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
             hf_config.linear_num_value_heads,
@@ -963,8 +985,20 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if cache_config.use_replayssm and not use_recoverssm
+            else None,
         )
+        if use_recoverssm:  # replay record [HV, spec_query_len, V + K + 1]
+            shapes = (
+                *shapes,
+                (
+                    hf_config.linear_num_value_heads // tp_size,
+                    num_spec + 1,
+                    hf_config.linear_value_head_dim + hf_config.linear_key_head_dim + 1,
+                ),
+            )
+        return shapes
 
     @classmethod
     def get_mamba_state_dtype_from_config(
@@ -1265,10 +1299,11 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
-    def get_mamba_state_shape_from_config(
+    def get_mamba_state_shape_from_config(  # type: ignore[override]
         cls,
         vllm_config: VllmConfig,
     ) -> MambaStateShapes:
+        # GDN RecoverSSM adds a third state (the replay record) to Qwen3.5's two.
         return Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
