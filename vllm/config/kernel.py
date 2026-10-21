@@ -433,6 +433,13 @@ class KernelConfig:
     Requires eager execution; CPU count polling cannot be CUDA graph captured.
     """
 
+    nvfp4_scale_compression: bool = False
+    """Losslessly compress Qwen4Exp routed NVFP4 scales on SM120.
+
+    Requires synchronous TP1 FlashInfer CUTLASS; draft experts stay unchanged.
+    Weight mutation, export, sleep and overlapping execution are unsupported.
+    """
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -704,6 +711,13 @@ class KernelConfig:
                         "offload without UVA. Enable UVA or disable CPU weight "
                         "offload or scale compression."
                     )
+
+        if self.nvfp4_scale_compression:
+            from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+                validate_nvfp4_scale_compression,
+            )
+
+            validate_nvfp4_scale_compression(vllm_config)
 
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
