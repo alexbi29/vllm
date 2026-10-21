@@ -347,6 +347,9 @@ class KernelConfig:
     Weight mutation, export, sleep and overlapping execution are unsupported.
     """
 
+    qwen4_exp_sm120_bf16_gemm: bool = False
+    """Use measured BF16 small-row projection plans for Qwen4Exp on SM120."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
