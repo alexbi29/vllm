@@ -350,6 +350,9 @@ class KernelConfig:
     qwen4_exp_sm120_bf16_gemm: bool = False
     """Use measured BF16 small-row projection plans for Qwen4Exp on SM120."""
 
+    qwen4_exp_sm120_moe_tactics: bool = False
+    """Use offline CUTLASS tactics with resident Qwen4Exp NVFP4 scales."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -612,6 +615,10 @@ class KernelConfig:
                         "offload or scale compression."
                     )
 
+        if self.qwen4_exp_sm120_moe_tactics and not self.nvfp4_scale_compression:
+            raise ValueError(
+                "Qwen4Exp SM120 MoE tactics require nvfp4_scale_compression"
+            )
         if self.nvfp4_scale_compression:
             from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
                 validate_nvfp4_scale_compression,
