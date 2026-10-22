@@ -37,6 +37,7 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     supported_options = DraftModelSpeculatorConfig.supported_options | {
         "draft_early_exit",
         "draft_lm_head_quantization",
+        "draft_lm_head_token_ranges",
     }
     uses_target_hidden_states = True
     one_token_draft_decodes = True
@@ -57,6 +58,17 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     @classmethod
     def apply_options(cls, spec: SpeculativeConfig) -> None:
         check_draft_lm_head_quantization(spec)
+        if spec.draft_lm_head_token_ranges is not None:
+            from vllm.config.speculative import normalize_token_ranges
+
+            if spec.draft_lm_head_quantization is not None:
+                raise ValueError(
+                    "draft_lm_head_token_ranges and draft_lm_head_quantization "
+                    "are mutually exclusive."
+                )
+            spec.draft_lm_head_token_ranges = normalize_token_ranges(
+                spec.draft_lm_head_token_ranges
+            )
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: ModelConfig) -> bool:
