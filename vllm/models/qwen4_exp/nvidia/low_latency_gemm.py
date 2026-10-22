@@ -1067,8 +1067,6 @@ def _runtime_ok(
 
 
 class _Qwen4ExpLowLatencyApply:
-    use_sm120_verify: bool = False
-
     def apply(
         self,
         layer: nn.Module,
@@ -1076,9 +1074,7 @@ class _Qwen4ExpLowLatencyApply:
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is None and not envs.VLLM_BATCH_INVARIANT:
-            return torch.ops.vllm.qwen4_exp_low_latency_gemm(
-                x, layer.weight, self.use_sm120_verify
-            )
+            return torch.ops.vllm.qwen4_exp_low_latency_gemm(x, layer.weight)
         return super().apply(layer, x, bias)  # type: ignore[misc]
 
 
@@ -1097,19 +1093,7 @@ def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor
     return torch.zeros(n, dtype=dtype, device=device)
 
 
-def _qwen4_exp_low_latency_gemm(
-    x: torch.Tensor, weight: torch.Tensor, use_sm120_verify: bool = False
-) -> torch.Tensor:
-    if (
-        use_sm120_verify
-        and current_platform.is_device_capability(120)
-        and not envs.VLLM_BATCH_INVARIANT
-    ):
-        from .ops.sm120_gemm import sm120_projection_gemm
-
-        out = sm120_projection_gemm(x, weight)
-        if out is not None:
-            return out
+def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability(), {}
     )
@@ -1141,7 +1125,7 @@ def _qwen4_exp_low_latency_gemm(
 
 
 def _qwen4_exp_low_latency_gemm_fake(
-    x: torch.Tensor, weight: torch.Tensor, use_sm120_verify: bool = False
+    x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -1159,7 +1143,6 @@ def enable_qwen4_exp_low_latency_gemm(
 ) -> None:
     capability = current_platform.get_device_capability()
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability, {})
-    use_sm120_verify = False
     if capability == (12, 0):
         config = get_current_vllm_config_or_none()
         if config is None or not config.kernel_config.qwen4_exp_sm120_bf16_gemm:
@@ -1168,8 +1151,6 @@ def enable_qwen4_exp_low_latency_gemm(
                 for shape, plan in plans.items()
                 if shape not in QWEN4_EXP_SM120_OPT_IN_GEMM_PLANS
             }
-        else:
-            use_sm120_verify = config.kernel_config.qwen4_exp_sm120_verify_gemm
     if dtype != torch.bfloat16 or not plans:
         return
     if not shape_dynamic_skinny_gemm.is_available():
@@ -1199,7 +1180,6 @@ def enable_qwen4_exp_low_latency_gemm(
             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
-        child.quant_method.use_sm120_verify = use_sm120_verify
         warmup_configs.update(plan.values())
         installed += 1
 
