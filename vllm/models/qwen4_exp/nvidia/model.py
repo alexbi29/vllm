@@ -104,6 +104,7 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .weight_placement import move_embedding_to_host, quantize_dense_fp8
 
 
 def without_modelopt_fp4(
@@ -834,6 +835,16 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             weights,
             mapper=mapper,
         )
+        if envs.VLLM_QWEN4_EXP_EMBED_TOKENS_HOST and not isinstance(
+            self.embed_tokens, PPMissingLayer
+        ):
+            move_embedding_to_host(self.embed_tokens)
+        if envs.VLLM_QWEN4_EXP_FP8_DENSE:
+            quantize_dense_fp8(
+                self,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE_KERNEL,
+            )
         return loaded
 
 
