@@ -557,8 +557,8 @@ class SpeculativeConfig:
     # Advanced control
     draft_lm_head_quantization: QuantSpec | None = None
     """Online quantization of the drafter's copy of a target lm_head it shares
-    (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
-    Spark DSpark drafter's own heads on ROCm and the single_forward and
+    (EAGLE, MTP, DFlash and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the
+    Muse Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
     `fp8_per_channel`, "nvfp4" for `nvfp4_weight_only`, or "int8" for
     `int8_per_channel_static`;
