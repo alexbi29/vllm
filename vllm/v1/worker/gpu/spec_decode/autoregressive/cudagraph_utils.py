@@ -46,7 +46,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             desc if desc in self.graphs else replace(desc, cg_mode=CUDAGraphMode.NONE)
         )
 
-    def capture(
+    def capture(  # type: ignore[override]
         self,
         forward_fn: Callable,
         model_state: ModelState,
@@ -57,6 +57,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        include_single_step: bool = False,
     ) -> None:
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
@@ -67,12 +68,14 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
             )
             # K follows the unpadded scheduled request count, so one graph
-            # size can need several widths.
+            # size can need several widths. Q-only drafters (Gemma4) also decode
+            # a single speculative step.
+            min_k = 1 if include_single_step else 2
             reachable = {
                 (desc, k)
                 for table in self._decode_descs.values()
                 for desc, k in zip(table, dense_schedule)
-                if k > 1
+                if k >= min_k
             }
             widths = sorted(set(dense_schedule), reverse=True)
             self._capture_descs = {
