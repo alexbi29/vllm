@@ -42,6 +42,9 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
 )
+from vllm.model_executor.layers.quantization.online.lm_head_fp8 import (
+    fit_fp8_head_scales,
+)
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
@@ -450,6 +453,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
     activation_quant_key: QuantKey | None = kFp8DynamicTokenSym
     accepts_activation_override = True
     supports_lm_head = True
+    # Refine each row's scale at load time (the drafter's lm_head copies).
+    fit_weight_scales = False
 
     def __init__(self, activation_quant_key: QuantKey | None = kFp8DynamicTokenSym):
         super().__init__()
@@ -522,6 +527,14 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                     "platform; use fp8_per_channel with FP8 activations (W8A8)."
                 )
 
+    def quantize_weight(
+        self, weight: torch.Tensor, scale: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        quantized = _fp8_quant_per_channel(weight, scale)
+        if self.fit_weight_scales:
+            return fit_fp8_head_scales(weight, quantized, scale)
+        return quantized, scale
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
@@ -543,7 +556,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             amax, _is_tp_sharded(layer, reduces_output_dim=False)
         )
         weight_scale = _fp8_channel_scale(amax)
-        qweight = _fp8_quant_per_channel(weight, weight_scale)
+        qweight, weight_scale = self.quantize_weight(weight, weight_scale)
 
         replace_parameter(layer, "weight", qweight.t())
         # Transposed to (K, N); the param keeps its checkpoint dims.
