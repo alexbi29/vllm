@@ -561,7 +561,9 @@ class SpeculativeConfig:
     Muse Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
-    `quantization_config.draft_lm_head` sets it. The target verifies with its
+    `quantization_config.draft_lm_head` sets it. An FP8 copy fits its per-row
+    weight scales at load time, never increasing a row's FP64 reconstruction
+    error. The target verifies with its
     own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that

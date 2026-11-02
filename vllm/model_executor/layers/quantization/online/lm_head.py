@@ -21,7 +21,10 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PtpcOnlineLinearMethod,
+    OnlineLinearBase,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -307,6 +310,8 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         output_dim=0,
         weight_loader=_quantized_at_load,
     )
+    if isinstance(head.quant_method, Fp8PtpcOnlineLinearMethod):
+        head.quant_method.fit_weight_scales = True
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
@@ -328,9 +333,10 @@ def quantized_lm_head_copy(
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
-    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
-    is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
-    changes.
+    FP8 copies fit per-row weight scales at load time, with a non-worse FP64
+    reconstruction-error guard. `lm_head` is left unchanged and no bf16 copy of
+    its weight is made. The copy is derived state: `refresh_quantized_lm_heads`
+    re-derives it after `lm_head` changes.
     """
     head = _quantize_copy(lm_head, quantization)
     # Keep it out of layerwise reload, which would re-run
