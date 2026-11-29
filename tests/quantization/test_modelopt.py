@@ -2437,12 +2437,13 @@ def test_native_nvfp4_resident_graph_selects_only_current_experts(
         (1, False, True, None),
         (2, False, False, None),
         (2, True, False, "PP1/DP1 without EP"),
-        (2, False, True, "measured for TP1 expert shapes"),
+        (2, False, True, None),
+        (4, False, True, "measured for TP1 and TP2 expert shapes"),
     ],
 )
 def test_nvfp4_scale_compression_parallel_scope(monkeypatch, tp, ep, tactics, error):
-    """TP shards each expert's scales, so TP>1 compresses per rank; EP and the
-    TP1-measured MoE tactics stay rejected."""
+    """TP shards each expert's scales, so TP>1 compresses per rank; EP stays
+    rejected and the MoE tactics need a measured (TP1 or TP2) shape."""
     from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
         validate_nvfp4_scale_compression,
     )
