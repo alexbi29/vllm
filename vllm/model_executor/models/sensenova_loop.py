@@ -17,7 +17,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .interfaces import HasInnerState, IsHybrid, SupportsMRoPE
+from .interfaces import HasInnerState, IsHybrid, MambaStateShapes, SupportsMRoPE
 from .qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5ForCausalLMBase,
@@ -134,13 +134,13 @@ class SenseNovaLoopForConditionalGeneration(
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[torch.dtype, torch.dtype]:
+    ) -> tuple[torch.dtype, ...]:
         return Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
+    ) -> MambaStateShapes:
         return Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
