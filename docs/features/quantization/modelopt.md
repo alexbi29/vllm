@@ -256,7 +256,10 @@ before enabling it.
 
 Post-load FP8 placement releases the original BF16 backing allocation while
 preserving the parameter object and its weight loader. This allows the smaller
-FP8 weights to return memory to the KV-cache budget.
+FP8 weights to return memory to the KV-cache budget. It and the host embedding
+move run in the model's post-load hook, after every checkpoint shard is
+loaded, so they also apply to checkpoints such as Qwen's FP8 one whose shard
+order loads the language model in several `load_weights` calls.
 
 The [GDN prefill gate precision](#gdn-prefill-gate-precision) correction also
 applies to Qwen4Exp. It preserves the compiler's flush-to-zero defaults and
