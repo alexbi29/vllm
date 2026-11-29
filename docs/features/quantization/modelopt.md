@@ -70,6 +70,14 @@ other dispatch paths retain their backend-specific behavior.
 Set `VLLM_MOE_SKIP_PADDING=0` before starting the engine to disable this
 optimization for comparisons.
 
+### GDN prefill gate precision
+
+FlashInfer GDN prefill uses CUDA libdevice exponentiation for the final gate
+inside fused preparation. This automatic behavior preserves the previous
+Torch-compatible gate rounding without a separate Torch launch. It also applies
+to ModelOpt NVFP4 models such as Qwen3.8-Flash-Next and is not limited to SM120.
+Prefill backends that consume log gates keep their existing preparation.
+
 ## Benchmarking with dummy weights
 
 For performance experiments with random weights, use `--load-format dummy`.
@@ -239,6 +247,14 @@ matching BF16 target projections, e.g. `linear_attn\.(in_proj_qkvz|out_proj)$`,
 to 128x128-block FP8 with dynamic 1x128 activation scales. This is lossy:
 Qwen's own FP8 checkpoint keeps these layers in BF16. Qualify output quality
 before enabling it.
+
+Post-load FP8 placement releases the original BF16 backing allocation while
+preserving the parameter object and its weight loader. This allows the smaller
+FP8 weights to return memory to the KV-cache budget.
+
+The [GDN prefill gate precision](#gdn-prefill-gate-precision) correction also
+applies to Qwen4Exp. It preserves the compiler's flush-to-zero defaults and
+FlashInfer's in-place output for ordinary and speculative prefill.
 
 The following kernel options also default off:
 

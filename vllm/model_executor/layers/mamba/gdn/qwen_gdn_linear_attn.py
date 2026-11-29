@@ -584,8 +584,7 @@ def fi_chunk_gated_delta_rule(
         fi_state, output_state = initial_state.to(torch.float32), None
     else:
         fi_state = output_state = initial_state
-    # Like FlashInfer's own API, g is the already-exponentiated gate;
-    # fused_post_conv_prep emits it directly (output_g_exp=True).
+    # Like FlashInfer's own API, callers supply the already-exponentiated gate.
     fi_g = g.to(torch.float32)
     fi_beta = beta.to(torch.float32)
     # cu_seqlens goes through as is: FlashInfer accepts int32 and int64.
