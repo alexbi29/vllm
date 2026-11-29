@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration-level regression tests for Qwen4Exp GDN/PLE RecoverSSM selection.
 
-``--use-replayssm`` with speculative decoding selects RecoverSSM for Qwen4Exp, as it
-does for Kimi-K3 KDA. The MTP drafter's derived config shares ``cache_config`` and must
+`--use-replayssm` with speculative decoding selects RecoverSSM for Qwen4Exp, as it
+does for Kimi-K3 KDA. The MTP drafter's derived config shares `cache_config` and must
 keep the choice. These tests run the real validator function against stand-in configs.
 """
 
@@ -43,12 +43,11 @@ def _config(
         or SimpleNamespace(
             use_recoverssm=False,
             use_replayssm=use_replayssm,
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         ),
         mamba_config=SimpleNamespace(
             enable_stochastic_rounding=False, backend=MambaBackendEnum.TRITON
         ),
-        use_v2_model_runner=True,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         kv_transfer_config=None,
     )
@@ -98,7 +97,6 @@ def test_derived_drafter_keeps_the_choice_and_runs_the_checks():
         ("parallel_config__pipeline_parallel_size", 2, "pipeline_parallel_size"),
         ("mamba_config__enable_stochastic_rounding", True, "stochastic"),
         ("mamba_config__backend", "flashinfer", "mamba-backend triton"),
-        ("use_v2_model_runner", False, "V2_MODEL_RUNNER"),
     ],
 )
 def test_runtime_checks_reject(override, value, match):
