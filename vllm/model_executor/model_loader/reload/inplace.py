@@ -65,7 +65,8 @@ def reload_weights(
             processed into kernel format (repacking, renaming, etc.)
 
     """
-    if vllm_config.kernel_config.nvfp4_scale_compression:
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    if getattr(kernel_config, "nvfp4_scale_compression", False):
         raise RuntimeError("Weight reload is unsupported with NVFP4 scale compression")
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
