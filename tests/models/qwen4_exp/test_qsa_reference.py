@@ -2048,8 +2048,12 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(513, 6, 1, 784, True, 17, "bf16", False, id="tp4_r513"),
         pytest.param(700, 6, 1, 800, True, 23, "bf16", False, id="tp4_r700"),
         pytest.param(1024, 24, 2, 1600, True, 33, "bf16", False, id="tp1_r1024"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "bf16", False, id="tp1_r2048_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "bf16", False, id="tp1_r2048_uniform"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "bf16", False, id="tp1_r2048_prefill"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "bf16", False, id="tp1_r2048_uniform"
+        ),
         pytest.param(
             2048, 24, 2, 1600, True, 63, "bf16", True, id="sm120_one_split_stock_page"
         ),
@@ -2059,12 +2063,18 @@ def test_qsa_block_expansion_correctness() -> None:
         # fp8_e4m3 K/V caches on the TP1 head split.
         pytest.param(1, 24, 2, 1600, True, 2, "fp8", False, id="tp1_r1_fp8"),
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", False, id="tp1_r128_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "fp8", False, id="tp1_r2048_prefill_fp8"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "fp8", False, id="tp1_r2048_uniform_fp8"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "fp8", False, id="tp1_r2048_prefill_fp8"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "fp8", False, id="tp1_r2048_uniform_fp8"
+        ),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
         pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", False, id="tp4_r32_fp8_hard"),
-        pytest.param(128, 24, 2, 1568, True, 7, "fp8_hard", False, id="tp1_r128_fp8_hard"),
+        pytest.param(
+            128, 24, 2, 1568, True, 7, "fp8_hard", False, id="tp1_r128_fp8_hard"
+        ),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(

@@ -3190,6 +3190,8 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
 def test_canonicalize_marlin_moe_token_order():
     block_size_m = 4
     num_valid_tokens = 9

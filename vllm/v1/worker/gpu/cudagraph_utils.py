@@ -310,9 +310,9 @@ class CudaGraphManager:
         separate_decode_routine = self.cudagraph_mode.separate_routine()
         max_gdn_recoverssm_tokens: int | None = None
         model_config = getattr(self.vllm_config, "model_config", None)
-        if getattr(
-            self.vllm_config.cache_config, "use_recoverssm", False
-        ) and getattr(model_config, "architecture", None) in (
+        if getattr(self.vllm_config.cache_config, "use_recoverssm", False) and getattr(
+            model_config, "architecture", None
+        ) in (
             "Qwen4ExpForCausalLM",
             "Qwen4ExpForConditionalGeneration",
             "Qwen4ExpMTP",

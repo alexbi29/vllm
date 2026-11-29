@@ -313,7 +313,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       if constexpr (WriteReplay) {
         // The decay as multiplied below, so the commit replays this exact
         // float.
-        replay_record[t * replay.position + kDimV + kDimK] = shared_decay[t];
+        replay_record[t * replay.position + kDimV + kDimK] = tokens[t].decay;
       }
     }
   }
@@ -587,8 +587,7 @@ void launch_gdn_decode_post_conv_mtp(
               static_cast<const int*>(state_indices.data_ptr()),
               static_cast<const int*>(cu_seqlens.data_ptr()),
               num_accepted_tokens, static_cast<StateT*>(state.data_ptr()),
-              output_gate,
-              norm_weight.data_ptr(),
+              output_gate, norm_weight.data_ptr(),
               static_cast<__nv_bfloat16*>(out.data_ptr()), num_key_heads,
               num_value_heads, static_cast<int>(state_indices.size(1)),
               dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
@@ -738,12 +737,12 @@ void run_gdn_decode_post_conv_mtp(
   // Replay rows may be strided (RecoverSSM passes the checkpoint column of the
   // [N, 1 + num_spec] spec state indices). The 16-bit kernel, used only
   // without replay, indexes contiguous rows.
-  STD_TORCH_CHECK(
-      replay != nullptr ? state_indices.stride(1) == 1 &&
-                              state_indices.stride(0) >= state_indices.size(1)
-                        : state_indices.is_contiguous(),
-      replay != nullptr ? "state_indices must have contiguous rows"
-                        : "state_indices must be contiguous");
+  STD_TORCH_CHECK(replay != nullptr
+                      ? state_indices.stride(1) == 1 &&
+                            state_indices.stride(0) >= state_indices.size(1)
+                      : state_indices.is_contiguous(),
+                  replay != nullptr ? "state_indices must have contiguous rows"
+                                    : "state_indices must be contiguous");
   STD_TORCH_CHECK(cu_seqlens.is_contiguous(), "cu_seqlens must be contiguous");
   STD_TORCH_CHECK(output_gate.dim() == 3 && output_gate.size(0) == num_tokens &&
                       output_gate.size(1) == num_value_heads &&

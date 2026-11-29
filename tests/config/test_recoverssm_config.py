@@ -43,7 +43,7 @@ def _config(
         or SimpleNamespace(
             use_recoverssm=False,
             use_replayssm=use_replayssm,
-            mamba_cache_mode="align",
+            enable_prefix_caching=True,
         ),
         mamba_config=SimpleNamespace(
             enable_stochastic_rounding=False, backend=MambaBackendEnum.TRITON
