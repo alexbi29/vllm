@@ -57,15 +57,22 @@ MNK_FACTORS = [
     not current_platform.is_device_capability(120), reason="SM120 tactic plans"
 )
 @pytest.mark.parametrize("m", [4, 8, 16, 64, 2048, 6912, 8000, 8191, 8192])
+@pytest.mark.parametrize("intermediate", [640, 320], ids=["tp1", "tp2"])
 @torch.inference_mode()
 def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
-    m, monkeypatch, workspace_init
+    m, intermediate, monkeypatch, workspace_init
 ):
-    """Tactics must track new routes and exactly repeat unchanged graph inputs."""
+    """Tactics must track new routes and exactly repeat unchanged graph inputs.
+
+    The TP2 case uses one rank's shard (I=320) of the same experts."""
     from types import SimpleNamespace
 
-    if pytest.importorskip("flashinfer").__version__ not in ("0.7.2", "0.7.2.post1"):
-        pytest.skip("The opt-in tactic plans require FlashInfer 0.7.2 or 0.7.2.post1")
+    if pytest.importorskip("flashinfer").__version__ not in (
+        "0.7.2",
+        "0.7.2.post1",
+        "0.7.4",
+    ):
+        pytest.skip("The opt-in tactic plans require FlashInfer 0.7.2 or 0.7.4")
 
     from vllm.compilation import backends
     from vllm.model_executor.layers.quantization.utils import nvfp4_resident
@@ -74,13 +81,13 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
     config = VllmConfig()
     with set_current_vllm_config(config):
         w1, w2, quant = make_test_quant_config(
-            512, 640, 2560, torch.bfloat16, "nvfp4", make_gate=True
+            512, intermediate, 2560, torch.bfloat16, "nvfp4", make_gate=True
         )
         moe = FusedMoEConfig(
             num_experts=512,
             experts_per_token=10,
             hidden_dim=2560,
-            intermediate_size=640,
+            intermediate_size=intermediate,
             num_local_experts=512,
             num_logical_experts=512,
             activation=MoEActivation.SILU,
