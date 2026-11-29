@@ -20,25 +20,56 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
-_SM120_MOE_TACTICS = {
-    4: (12, 28),
-    8: (12, 28),
-    16: (12, 31),
-    64: (12, 29),
-    2048: (13, 31),
-    6912: (14, 17),
-    8000: (9, 26),
-    8191: (10, 26),
-    8192: (10, 17),
+# Offline FlashInfer CUTLASS (GEMM1, GEMM2) tactics for Qwen3.8-Flash-Next
+# E512/top10/H2560 NVFP4 experts on SM120, keyed by the per-rank expert shapes
+# (w13_weight, w2_weight) and then by row count. TP1 holds I=640 per rank and
+# TP2 I=320 (TP1 measured on FlashInfer 0.7.2, TP2 on 0.7.4, both at 450 W with
+# deterministic finalization). Row counts without an entry use default dispatch.
+_SM120_MOE_TACTICS: dict[
+    tuple[tuple[int, ...], tuple[int, ...]], dict[int, tuple[int, int]]
+] = {
+    ((512, 1280, 1280), (512, 2560, 320)): {
+        4: (12, 28),
+        8: (12, 28),
+        16: (12, 31),
+        64: (12, 29),
+        2048: (13, 31),
+        6912: (14, 17),
+        8000: (9, 26),
+        8191: (10, 26),
+        8192: (10, 17),
+    },
+    ((512, 640, 1280), (512, 2560, 160)): {
+        4: (13, 29),
+        8: (13, 29),
+        16: (12, 28),
+        64: (13, 28),
+        2048: (14, 31),
+        6912: (8, 26),
+        8000: (2, 26),
+        8191: (2, 26),
+        8192: (2, 26),
+    },
 }
+# Tensor-parallel sizes whose per-rank shapes have a measured table.
+_SM120_MOE_TACTICS_TP_SIZES = (1, 2)
 
 
 @cache
-def _validated_sm120_moe_tactics(device_index: int) -> dict[int, tuple[int, int]]:
+def _validated_sm120_moe_tactics(
+    device_index: int,
+    shapes: tuple[tuple[int, ...], tuple[int, ...]],
+) -> dict[int, tuple[int, int]]:
     import flashinfer
     from flashinfer.fused_moe.core import ActivationType, get_cutlass_fused_moe_module
     from flashinfer.utils import device_support_pdl
 
+    table = _SM120_MOE_TACTICS.get(shapes)
+    if table is None:
+        raise ValueError(
+            "SM120 MoE tactics are measured for Qwen3.8-Flash-Next E512/top10/H2560 "
+            f"experts at TP1 or TP2, not per-rank shapes {shapes}"
+        )
     # Qualify the native tactic inventory below after the dependency check.
     if flashinfer.__version__ not in ("0.7.2", "0.7.2.post1", "0.7.4"):
         raise RuntimeError(
@@ -75,14 +106,12 @@ def _validated_sm120_moe_tactics(device_index: int) -> dict[int, tuple[int, int]
         counts = (runner.get_gemm1_tactic_count(), runner.get_gemm2_tactic_count())
         if counts != (16, 16) or any(
             runner.get_tactic_occupancy(tactic) <= 0
-            for pair in _SM120_MOE_TACTICS.values()
+            for pair in table.values()
             for tactic in pair
         ):
             raise RuntimeError("FlashInfer CUTLASS tactics differ from the SM120 plans")
-    logger.info_once(
-        "Qwen4Exp SM120 offline MoE tactics enabled: %s", str(_SM120_MOE_TACTICS)
-    )
-    return _SM120_MOE_TACTICS
+    logger.info_once("Qwen4Exp SM120 offline MoE tactics enabled: %s", str(table))
+    return table
 
 
 @triton.jit(do_not_specialize=["NUM", "CAPACITY"])
@@ -200,16 +229,17 @@ def prepare_resident_nvfp4_scales(experts, layer):
     codecs = tuple(c.to_gpu(device) for c in encoded)
     resident = ResidentNvfp4Scales(codecs, scratch, all_ids, selected)
     if getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False):
+        expert_shapes = (tuple(layer.w13_weight.shape), tuple(layer.w2_weight.shape))
         if (
-            tuple(layer.w13_weight.shape) != (512, 1280, 1280)
-            or tuple(layer.w2_weight.shape) != (512, 2560, 320)
+            expert_shapes not in _SM120_MOE_TACTICS
             or experts.out_dtype != torch.bfloat16
             or experts.moe_config.experts_per_token != 10
         ):
             raise ValueError(
-                "SM120 MoE tactics require BF16 NVFP4 E512/top10/H2560/I640"
+                "SM120 MoE tactics require BF16 NVFP4 E512/top10/H2560 experts "
+                "with I640 (TP1) or I320 (TP2) per rank"
             )
-        resident.moe_tactics = _validated_sm120_moe_tactics(device.index)
+        resident.moe_tactics = _validated_sm120_moe_tactics(device.index, expert_shapes)
     decode_palette_pair(codecs, scratch, all_ids)
     experts.quant_config._w1.scale = scratch[0].view(torch.float8_e4m3fn)
     experts.quant_config._w2.scale = scratch[1].view(torch.float8_e4m3fn)
@@ -261,9 +291,9 @@ def validate_nvfp4_scale_compression(config):
         )
     if (
         getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False)
-        and parallel.tensor_parallel_size != 1
+        and parallel.tensor_parallel_size not in _SM120_MOE_TACTICS_TP_SIZES
     ):
         raise ValueError(
-            "qwen4_exp_sm120_moe_tactics are measured for TP1 expert shapes; "
-            "disable them with tensor_parallel_size > 1"
+            "qwen4_exp_sm120_moe_tactics are measured for TP1 and TP2 expert "
+            "shapes; disable them for other tensor_parallel_size values"
         )
