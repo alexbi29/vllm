@@ -855,6 +855,7 @@ steps:
   - vllm/model_executor/layers/layernorm.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
+  - vllm/third_party/flash_linear_attention/ops/fused_gdn_prefill_post_conv.py
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
   - vllm/model_executor/warmup/qwen_triton_warmup.py
