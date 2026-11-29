@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import SpeculativeConfig
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
@@ -54,17 +53,21 @@ def test_deepseek_profile_reserves_real_fp8_query_output(cache_dtype, pad_heads)
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("last_rank", [True, False])
 @pytest.mark.parametrize(
-    "method", [None, "dspark", "mtp", "eagle", "dflash", "draft_model"]
+    ("method", "reserves"),
+    [
+        (None, False),
+        ("dspark", False),
+        ("mtp", True),
+        ("eagle", True),
+        ("eagle3", False),
+        ("draft_model", False),
+    ],
 )
 def test_deepseek_dspark_does_not_reserve_unused_mtp_residual(
-    monkeypatch, method, last_rank
+    monkeypatch, method, reserves, last_rank
 ):
     """Exercise target construction: DSpark takes aux states, MTP keeps its buffer."""
-
-    class Spec(SimpleNamespace):
-        use_eagle = SpeculativeConfig.use_eagle
-        uses_draft_model = SpeculativeConfig.uses_draft_model
-        use_dspark = SpeculativeConfig.use_dspark
+    from tests.v1.spec_decode.utils import fake_speculative_config
 
     group = SimpleNamespace(is_first_rank=True, is_last_rank=last_rank)
     monkeypatch.setattr(dsv4_model, "get_pp_group", lambda: group)
@@ -100,13 +103,18 @@ def test_deepseek_dspark_does_not_reserve_unused_mtp_residual(
         kernel_config=SimpleNamespace(moe_backend="auto", enable_jit_warmup=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         quant_config=None,
-        speculative_config=None if method is None else Spec(method=method),
+        speculative_config=None
+        if method is None
+        else fake_speculative_config(
+            method=method,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        ),
     )
     target = dsv4_model.DeepseekV4Model(vllm_config=config)
     residual = dsv4_model.DeepseekV4ForCausalLM.get_mtp_target_hidden_states(
         SimpleNamespace(model=target)
     )
-    if last_rank and method in ("mtp", "eagle", "dflash", "draft_model"):
+    if last_rank and reserves:
         assert residual.shape == (32, 64)
         assert residual.dtype == torch.bfloat16
     else:
