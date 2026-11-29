@@ -591,6 +591,20 @@ class Qwen4ExpModel(nn.Module):
             self._mtp_hidden_buffer = None
 
     def process_weights_after_loading(self) -> None:
+        # Placement waits for every weight: the parent's AutoWeightsLoader
+        # calls load_weights once per contiguous run of checkpoint names, so a
+        # checkpoint whose shards interleave other modules loads this model in
+        # several calls. Both steps are no-ops on an already placed weight.
+        if envs.VLLM_QWEN4_EXP_EMBED_TOKENS_HOST and not isinstance(
+            self.embed_tokens, PPMissingLayer
+        ):
+            move_embedding_to_host(self.embed_tokens)
+        if envs.VLLM_QWEN4_EXP_FP8_DENSE:
+            quantize_dense_fp8(
+                self,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE_KERNEL,
+            )
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
             return
@@ -794,21 +808,10 @@ class Qwen4ExpModel(nn.Module):
             ignore_unexpected_prefixes=ignore_prefixes,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        loaded = loader.load_weights(
+        return loader.load_weights(
             weights,
             mapper=mapper,
         )
-        if envs.VLLM_QWEN4_EXP_EMBED_TOKENS_HOST and not isinstance(
-            self.embed_tokens, PPMissingLayer
-        ):
-            move_embedding_to_host(self.embed_tokens)
-        if envs.VLLM_QWEN4_EXP_FP8_DENSE:
-            quantize_dense_fp8(
-                self,
-                envs.VLLM_QWEN4_EXP_FP8_DENSE,
-                envs.VLLM_QWEN4_EXP_FP8_DENSE_KERNEL,
-            )
-        return loaded
 
 
 class Qwen4ExpForCausalLM(

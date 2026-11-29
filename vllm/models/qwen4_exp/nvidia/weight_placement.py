@@ -104,6 +104,8 @@ def quantize_dense_fp8(
         # Parameter replacement must see the online method so it releases the
         # BF16 source storage instead of repacking FP8 into that larger allocation.
         module.quant_method = method
+        # The BF16 skinny-GEMM mark would only make warmup compile its plans.
+        module.__dict__.pop("use_skinny_gemm", None)
         method.process_weights_after_loading(module)
         converted.append(name)
     torch.accelerator.empty_cache()
