@@ -241,9 +241,11 @@ def validate_nvfp4_scale_compression(config):
         raise ValueError(
             "NVFP4 scale compression requires Qwen4Exp on SM120 with FlashInfer CUTLASS"
         )
+    # Tensor parallelism shards each expert's scales, so every rank compresses
+    # its own shard and routes with the replicated global expert ids. Expert
+    # parallelism would remap those ids and is not supported.
     if (
-        parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
+        parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or parallel.enable_expert_parallel
         or parallel.enable_eplb
@@ -254,6 +256,14 @@ def validate_nvfp4_scale_compression(config):
         or config.offload_config.prefetch.offload_group_size > 0
     ):
         raise ValueError(
-            "NVFP4 scale compression requires TP1 without "
+            "NVFP4 scale compression requires PP1/DP1 without "
             "EP/EPLB, ubatching, sleep, LoRA or CPU weight offload"
+        )
+    if (
+        getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False)
+        and parallel.tensor_parallel_size != 1
+    ):
+        raise ValueError(
+            "qwen4_exp_sm120_moe_tactics are measured for TP1 expert shapes; "
+            "disable them with tensor_parallel_size > 1"
         )
