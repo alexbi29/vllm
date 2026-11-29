@@ -205,10 +205,11 @@ vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
 ```
 
-This option defaults off and requires SM120, TP1 execution and
-FlashInfer CUTLASS (selected automatically for the opt-in). EP/EPLB,
-overlapping microbatches, sleep, LoRA and CPU expert-weight offload are
-unsupported. PLE host offload is supported. Weight reload, mutation, checksums
+This option defaults off and requires SM120 and FlashInfer CUTLASS (selected
+automatically for the opt-in). Tensor parallelism is supported: each rank
+compresses its own shard of the expert scales and routes with the replicated
+global expert ids. Pipeline/data parallelism, EP/EPLB, overlapping
+microbatches, sleep, LoRA and CPU expert-weight offload are unsupported. PLE host offload is supported. Weight reload, mutation, checksums
 and state export fail explicitly while scales alias mutable shared buffers.
 
 Compression adds reconstruction work. Measure GPU KV capacity, decode,
@@ -239,7 +240,8 @@ Two lossless capacity/latency options are independent of the kernel config:
   ranges (row slices of the shared head, no copy). Qwen's BPE ids are roughly
   frequency ordered, so this drops about 60% of each draft step's head
   bandwidth at an unchanged acceptance length; target verification is
-  unchanged.
+  unchanged. With tensor parallelism each rank scores the part of the ranges
+  inside its vocab shard, and the logits are gathered as for the full head.
   Adding `"draft_lm_head_quantization": "fp8"` quantizes only those rows,
   with fitted per-row scales, into one compact FP8 head. On SM120 this raised
   C1 decode by about 5% at an unchanged acceptance rate, for about 250 MiB
@@ -267,10 +269,13 @@ The following kernel options also default off:
   standard dispatch.
 - `qwen4_exp_sm120_moe_tactics` selects offline FlashInfer CUTLASS MoE
   tactics for the measured E512/top10/H2560/I640 shapes. It requires resident
-  scale compression and FlashInfer 0.7.2; startup checks the native tactic
-  table. Other row counts retain default dispatch.
+  scale compression, TP1 (other tensor-parallel sizes shard the expert shapes
+  and are rejected) and FlashInfer 0.7.2 or 0.7.4; startup checks the native
+  tactic table. Other row counts retain default dispatch.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
-  prefills with two local KV heads and at least 2048 rows.
+  prefills with two local KV heads and at least 2048 rows (TP1 for
+  Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no
+  effect).
 - `qwen4_exp_sm120_hc_up_mix` fuses the HC up projection with sigmoid and
   four-stream mixing at 6912, 8191 and 8192 rows. It preserves BF16 gate
   rounding and requires HC4/H2560/rank320 without LoRA. Other configurations

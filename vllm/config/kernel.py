@@ -343,7 +343,8 @@ class KernelConfig:
     nvfp4_scale_compression: bool = False
     """Losslessly compress Qwen4Exp routed NVFP4 scales on SM120.
 
-    Requires synchronous TP1 FlashInfer CUTLASS; draft experts stay unchanged.
+    Requires FlashInfer CUTLASS without expert, data or pipeline parallelism
+    (tensor parallelism is supported); draft experts stay unchanged.
     Weight mutation, export, sleep and overlapping execution are unsupported.
     """
 
