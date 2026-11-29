@@ -2208,3 +2208,51 @@ def test_native_nvfp4_resident_graph_selects_only_current_experts(
                         continue
                     expected[expert] = reference[expert]
                 np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+
+@pytest.mark.parametrize(
+    ("tp", "ep", "tactics", "error"),
+    [
+        (1, False, True, None),
+        (2, False, False, None),
+        (2, True, False, "PP1/DP1 without EP"),
+        (2, False, True, "measured for TP1 expert shapes"),
+    ],
+)
+def test_nvfp4_scale_compression_parallel_scope(monkeypatch, tp, ep, tactics, error):
+    """TP shards each expert's scales, so TP>1 compresses per rank; EP and the
+    TP1-measured MoE tactics stay rejected."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+        validate_nvfp4_scale_compression,
+    )
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda c: c == 120)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+            enable_sleep_mode=False,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=ep,
+            enable_eplb=False,
+            use_ubatching=False,
+        ),
+        kernel_config=SimpleNamespace(
+            moe_backend="auto", qwen4_exp_sm120_moe_tactics=tactics
+        ),
+        lora_config=None,
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0),
+            prefetch=SimpleNamespace(offload_group_size=0),
+        ),
+    )
+    if error is None:
+        validate_nvfp4_scale_compression(config)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_nvfp4_scale_compression(config)

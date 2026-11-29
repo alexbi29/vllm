@@ -322,3 +322,68 @@ def test_token_ranges_accept_draft_head_quantization():
     )
     EagleSpeculatorConfig.apply_options(spec)
     assert spec.draft_lm_head_token_ranges == [(0, 8), (10, 12)]
+
+
+@requires_cuda
+@pytest.mark.parametrize("quantization", [None, "fp8"])
+@pytest.mark.parametrize(
+    ("shard", "expected_rows"),
+    [(0, [(0, 1000)]), (1, [(1900, 2000)]), ("empty", [])],
+    ids=["rank0", "rank1", "no-overlap"],
+)
+def test_token_ranges_follow_the_vocab_shard(
+    default_vllm_config, dist_init, monkeypatch, quantization, shard, expected_rows
+):
+    """With TP, each rank scores only the global ranges inside its vocab shard,
+    at shard-local rows; the logits processor gathers the shards as usual."""
+    import dataclasses
+
+    # Online methods read the model dtype from the current config.
+    model_config = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=model_config),
+    )
+
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        subset_lm_head_copy,
+    )
+
+    half = VOCAB // 2
+    head = ParallelLMHead(half, HIDDEN, disable_tp=True)
+    gen = torch.Generator().manual_seed(3)
+    head.weight.data.copy_(torch.randn(head.weight.shape, generator=gen) * 0.02)
+    head = head.to("cuda", torch.bfloat16)
+    start = 0 if shard == 0 else half
+    padded = head.weight.shape[0]
+    head.shard_indices = dataclasses.replace(
+        head.shard_indices,
+        padded_org_vocab_start_index=start,
+        padded_org_vocab_end_index=start + padded,
+        padded_added_vocab_start_index=start + padded,
+        padded_added_vocab_end_index=start + padded,
+        org_vocab_start_index=start,
+        org_vocab_end_index=start + half,
+        added_vocab_start_index=start + half,
+        added_vocab_end_index=start + half,
+    )
+    ranges = [(0, 1000), (3900, VOCAB)] if shard != "empty" else [(1000, 1500)]
+    draft_head = subset_lm_head_copy(head, ranges, quantization)
+    assert getattr(draft_head.quant_method, "ranges", None) == expected_rows
+    assert hasattr(draft_head, "compact") == bool(quantization and expected_rows)
+
+    hidden = torch.randn(8, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    out = draft_head.quant_method.apply(draft_head, hidden)
+    rows = head.weight.shape[0]  # the shard, padded to the head's padding size
+    assert out.shape == (8, rows) and rows >= half
+    inside = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    for a, b in expected_rows:
+        inside[a:b] = True
+    assert torch.isneginf(out[:, ~inside]).all()
+    if expected_rows:
+        ref = (hidden @ head.weight.T)[:, inside].float()
+        got = out[:, inside].float()
+        if quantization is None:
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        else:
+            assert ((got - ref).norm() / ref.norm()).item() < 0.05

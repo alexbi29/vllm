@@ -429,17 +429,29 @@ def subset_lm_head_copy(
     ranges: list[tuple[int, int]],
     quantization: Literal["fp8", "nvfp4"] | None = None,
 ) -> ParallelLMHead:
-    """A drafter head that scores only the token ids in `ranges` (TP1).
+    """A drafter head that scores only the token ids in `ranges`.
+
+    `ranges` are global token ids. With tensor parallelism each rank keeps the
+    part of them inside its vocab shard, as local row ranges; the logits
+    processor gathers the shards as for the full head.
 
     With `quantization`, only the selected rows are quantized, into one
     compact head that `refresh_quantized_lm_heads` re-derives from `lm_head`.
     """
-    if lm_head.tp_size != 1 or not isinstance(
+    if not isinstance(
         lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
     ):
-        raise ValueError("A subset lm_head copy needs an unquantized TP1 lm_head.")
-    vocab = lm_head.weight.shape[0]
-    ranges = sorted((max(0, a), min(vocab, b)) for a, b in ranges if a < b)
+        raise ValueError("A subset lm_head copy needs an unquantized lm_head.")
+    shard = lm_head.shard_indices
+    if shard.num_added_elements:
+        raise ValueError("A subset lm_head copy does not support added vocab.")
+    start, end = shard.org_vocab_start_index, shard.org_vocab_end_index
+    global_ranges = ranges
+    ranges = sorted(
+        (max(a, start) - start, min(b, end) - start)
+        for a, b in ranges
+        if max(a, start) < min(b, end)
+    )
     dtype = lm_head.weight.dtype
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
@@ -457,17 +469,18 @@ def subset_lm_head_copy(
     for param in head.parameters(recurse=False):
         if hasattr(param, "weight_loader"):
             del param.weight_loader
-    if quantization is not None:
+    if quantization is not None and ranges:
         compact = _quantized_rows_copy(lm_head, ranges, quantization)
         get_layerwise_info(compact).reset()
         _SUBSET_SOURCES[compact] = (lm_head, ranges, quantization)
         head.compact = compact
     get_layerwise_info(head).reset()
     logger.info(
-        "Drafter lm_head restricted to %d of %d tokens%s: %s",
+        "Drafter lm_head restricted to %d of %d tokens%s: %s (shard rows %s)",
         sum(b - a for a, b in ranges),
-        vocab,
+        end - start,
         f" ({quantization})" if quantization is not None else "",
+        global_ranges,
         ranges,
     )
     return head
