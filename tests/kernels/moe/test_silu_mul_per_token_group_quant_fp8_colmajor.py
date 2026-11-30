@@ -6,6 +6,7 @@ import torch
 
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     _per_token_group_quant_fp8_colmajor,
+    per_token_group_quant_fp8_packed_for_deepgemm,
     silu_mul_per_token_group_quant_fp8_colmajor,
     silu_mul_quant_fp8_packed_triton,
 )
@@ -258,3 +259,38 @@ def test_relu2_quant_matches_ue8m0_ceil(group_size: int):
     )
     scales = _unpack_ue8m0(s, M, N // group_size)
     torch.testing.assert_close(scales, ref_s, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="csrc situ_and_mul")
+@pytest.mark.parametrize("linear_beta", [25.0, None])
+@pytest.mark.parametrize("rows", ["dense", "expert_ends"])
+def test_fused_situ_matches_unfused(linear_beta: float | None, rows: str):
+    """Fused SiTU + packed UE8M0 quant is byte-identical to situ_and_mul
+    followed by the packed quant, on every row it writes."""
+    set_random_seed(0)
+    M, N, beta = 320, 2 * 2048, 4.0
+    x = torch.randn((M, N), dtype=torch.bfloat16, device=DEVICE) * 4
+    act = torch.empty((M, N // 2), dtype=torch.bfloat16, device=DEVICE)
+    torch.ops._C.situ_and_mul(
+        act, x, beta, -1.0 if linear_beta is None else linear_beta
+    )
+    ref_q, ref_s = per_token_group_quant_fp8_packed_for_deepgemm(
+        act, 128, use_ue8m0=True
+    )
+
+    kwargs: dict = {}
+    live = torch.arange(M, device=DEVICE)
+    if rows == "expert_ends":
+        # Three experts at alignment 64: live rows [0,50), [64,64+20), [128,128+64).
+        kwargs["expert_ends"] = torch.tensor(
+            [50, 84, 192], dtype=torch.int32, device=DEVICE
+        )
+        kwargs["expert_alignment"] = 64
+        live = torch.cat(
+            [torch.arange(0, 50), torch.arange(64, 84), torch.arange(128, 192)]
+        ).to(DEVICE)
+    q, s = silu_mul_quant_fp8_packed_triton(
+        x, 128, situ_betas=(beta, linear_beta), **kwargs
+    )
+    assert torch.equal(q[live].view(torch.uint8), ref_q[live].view(torch.uint8))
+    assert torch.equal(s[live], ref_s[live])
