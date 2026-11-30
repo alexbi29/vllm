@@ -74,6 +74,7 @@ _NESTED_HF_CONFIG_KEYS = frozenset(
 
 MTPModelTypes = Literal[
     "deepseek_mtp",
+    "ernie5_5_moe_mtp",
     "dots3_note_mtp",
     "mimo_mtp",
     "mimo_v2_mtp",
@@ -838,6 +839,9 @@ class SpeculativeConfig:
             # target's config, so it needs none of the rewrites below
             hf_config.update(transformers_mtp_overrides)
             return hf_config
+        from vllm.models.ernie5_5.hooks import ernie5_hf_config_override
+
+        hf_config = ernie5_hf_config_override(hf_config)
         initial_architecture = hf_config.architectures[0]
         if (
             initial_architecture == "DSparkDraftModel"
@@ -1532,6 +1536,9 @@ class SpeculativeConfig:
                 "draft_sample_method='probabilistic'."
             )
 
+        from vllm.models.ernie5_5.hooks import default_bundled_dspark_tokens
+
+        default_bundled_dspark_tokens(self)
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1779,6 +1786,9 @@ class SpeculativeConfig:
         """EagleConfig and ExtractHiddenStatesConfig update architectures, so update all
         architectures-related fields in self.draft_model_config
         """
+        from vllm.models.ernie5_5.hooks import undo_ernie5_dspark_rewrite
+
+        undo_ernie5_dspark_rewrite(self)
         self.draft_model_config.hf_text_config = get_hf_text_config(
             self.draft_model_config.hf_config
         )

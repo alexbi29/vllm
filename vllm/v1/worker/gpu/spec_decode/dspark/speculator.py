@@ -188,7 +188,11 @@ class DSparkSpeculator(DFlashSpeculator):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample draft ids from the logits. If `bias` is provided, the Gumbel
-        kernel adds it."""
+        kernel adds it. A draft model may transform its logits first through an
+        optional `postprocess_draft_logits` (ERNIE 5.5's multimax head)."""
+        postprocess = getattr(self.model, "postprocess_draft_logits", None)
+        if postprocess is not None:
+            logits = postprocess(logits)
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
         if self.draft_logits is None:
             draft_ids = greedy_argmax(logits)

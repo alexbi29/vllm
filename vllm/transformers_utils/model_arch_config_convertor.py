@@ -872,7 +872,23 @@ class MossAudioModelArchConfigConvertor(ModelArchConfigConvertorBase):
 
 
 # hf_config.model_type -> convertor class
+class Ernie5_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def is_deepseek_mla(self) -> bool:
+        from vllm.models.ernie5_5.hooks import is_ernie5_deepseek_mla
+
+        return is_ernie5_deepseek_mla(self.hf_text_config)
+
+
+class Ernie5_5MoeMTPModelArchConfigConvertor(DeepSeekMTPModelArchConfigConvertor):
+    def is_deepseek_mla(self) -> bool:
+        from vllm.models.ernie5_5.hooks import is_ernie5_deepseek_mla
+
+        return is_ernie5_deepseek_mla(self.hf_text_config)
+
+
 MODEL_ARCH_CONFIG_CONVERTORS = {
+    "ernie5_5_moe": Ernie5_5ModelArchConfigConvertor,
+    "ernie5_5_moe_mtp": Ernie5_5MoeMTPModelArchConfigConvertor,
     "bailing_hybrid_mtp": BailingHybridMTPModelArchConfigConvertor,
     "cohere_asr": CohereAsrModelArchConfigConvertor,
     "deepseek_mtp": DeepSeekMTPModelArchConfigConvertor,

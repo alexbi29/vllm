@@ -219,3 +219,8 @@ def register_lazy_reasoning_parsers():
 
 
 register_lazy_reasoning_parsers()
+ReasoningParserManager.register_lazy_module(
+    "ernie5",
+    "vllm.models.ernie5_5.reasoning_parser",
+    "Ernie5ParserReasoningAdapter",
+)

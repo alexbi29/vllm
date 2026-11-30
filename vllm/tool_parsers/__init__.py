@@ -289,3 +289,6 @@ def register_lazy_tool_parsers():
 
 
 register_lazy_tool_parsers()
+ToolParserManager.register_lazy_module(
+    "ernie5", "vllm.models.ernie5_5.tool_parser", "Ernie5ToolParser"
+)
