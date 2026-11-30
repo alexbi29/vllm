@@ -154,6 +154,18 @@ def _valid_deep_gemm(
     return True
 
 
+def _fused_situ_betas(
+    experts: "DeepGemmExperts | DeepGemmFP4Experts", activation: MoEActivation
+) -> tuple[float, float | None] | None:
+    """SiTU's (beta, linear_beta) when the fused activation+quant kernel can
+    run it: SiTU and no gemm1 clamp."""
+    if activation != MoEActivation.SITU or experts.gemm1_clamp_limit is not None:
+        return None
+    config = experts.activation_config
+    assert config.activation_situ_beta is not None
+    return config.activation_situ_beta, config.activation_situ_linear_beta
+
+
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
@@ -335,7 +347,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     expert_alignment=expert_alignment,
                     expert_ids=expert_ids,
                 )
-            if fused_relu2:
+            situ_betas = _fused_situ_betas(self, activation)
+            if fused_relu2 or situ_betas:
                 return fused_silu_mul_fp8_quant_packed(
                     input=input,
                     output_q=output,
@@ -343,7 +356,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     expert_ends=expert_ends,
                     expert_alignment=expert_alignment,
                     expert_ids=expert_ids,
-                    relu2=True,
+                    relu2=fused_relu2,
+                    situ_betas=situ_betas,
                 )
             act_out = torch.empty(
                 (M_sum, activation_out_dim), dtype=input.dtype, device=input.device
@@ -790,8 +804,22 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 clamp_limit=self.gemm1_clamp_limit,
             )
 
-        # General gated activations (SWIGLUSTEP, SITU): apply the activation
-        # (self.activation forwards the situ betas from moe_config) then
+        if scale_fmt == DeepGemmQuantScaleFMT.UE8M0 and (
+            situ_betas := _fused_situ_betas(self, activation)
+        ):
+            # Live rows only, like the SILU path above.
+            return fused_silu_mul_fp8_quant_packed(
+                input=input,
+                output_q=output,
+                group_size=block_k,
+                expert_ends=expert_ends,
+                expert_alignment=expert_alignment,
+                row_indices=row_indices,
+                situ_betas=situ_betas,
+            )
+
+        # Other gated activations (SWIGLUSTEP): apply the activation
+        # (self.activation forwards its parameters from moe_config) then
         # FP8-requant into the layout DeepGEMM expects for this scale format.
         act_out = torch.empty(
             (M_sum, activation_out_dim), dtype=input.dtype, device=input.device
