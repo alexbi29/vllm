@@ -83,6 +83,9 @@ RENDERER_REGISTRY = RendererRegistry(
         for mode, (mod_relname, cls_name) in _VLLM_RENDERERS.items()
     }
 )
+RENDERER_REGISTRY.register(
+    "ernie5_5", "vllm.models.ernie5_5.renderer", "Ernie5_5Renderer"
+)
 """The global `RendererRegistry` instance."""
 
 

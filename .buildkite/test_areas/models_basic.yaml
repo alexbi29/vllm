@@ -554,6 +554,21 @@ steps:
       - pytest -v -s tests/models/qwen4_exp/test_ple.py
       - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
 
+- label: ":nvidia: (H200) ERNIE 5.5"
+  key: ernie5-5-unit-tests
+  automatic_shard: true
+  timeout_in_minutes: 30
+  device: h200_35gb
+  source_file_dependencies:
+  - vllm/models/ernie5_5/
+  - vllm/transformers_utils/configs/ernie5_5.py
+  - vllm/config/speculative.py
+  - vllm/renderers/online_renderer.py
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - tests/models/ernie5_5/
+  commands:
+    - pytest -v -s models/ernie5_5
+
 - label: ":nvidia: (B200) Qwen4 Exp Kernels"
   key: qwen4-exp-kernels-b200
   automatic_shard: true
