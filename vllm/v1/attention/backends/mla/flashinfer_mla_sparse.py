@@ -208,6 +208,11 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
     def supports_hisparse(cls) -> bool:
         return False
 
+    @classmethod
+    def supports_sink(cls) -> bool:
+        # FlashInfer's packed SM120 route takes a per-head sink.
+        return True
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [MultipleOf(64)]
