@@ -17,6 +17,19 @@ from vllm.triton_utils import tl, triton
 _ROWS = 32
 
 
+# Model tags (see `set_model_tag`) under which a speculative draft loads.
+_DRAFT_MODEL_TAGS = frozenset(
+    {"dspark_head", "dflash_head", "eagle_head", "draft_model"}
+)
+
+
+def is_draft_model_load() -> bool:
+    """Whether the model being built is a separately loaded draft."""
+    from vllm.compilation import backends
+
+    return backends.model_tag in _DRAFT_MODEL_TAGS
+
+
 def should_compress_mxfp4_scales(layer: torch.nn.Module) -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
@@ -26,7 +39,10 @@ def should_compress_mxfp4_scales(layer: torch.nn.Module) -> bool:
     from vllm.compilation import backends
 
     if backends.model_tag != "backbone":
-        return False
+        # A separate draft model (its own layer numbering) only on request.
+        return (
+            is_draft_model_load() and config.kernel_config.mxfp4_scale_compression_draft
+        )
     # Speculative layers retain their own scales and backend selection.
     match = re.search(r"(?:^|\.)layers\.(\d+)\.", layer.layer_name)
     return not (

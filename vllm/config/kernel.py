@@ -413,9 +413,20 @@ class KernelConfig:
     """Keep DeepGEMM MXFP4 expert scales losslessly compressed on GPU.
 
     Loads ordinary checkpoints and decodes active experts into shared scratch.
-    Currently excludes draft layers, EPLB and overlapping microbatches.
+    Currently excludes draft layers (see `mxfp4_scale_compression_draft`), EPLB
+    and overlapping microbatches.
     Weight reload, mutation, checksums and state export are unsupported.
     CPU weight offload via cpu_offload_gb requires UVA; CPU KV offload is unaffected.
+    """
+
+    mxfp4_scale_compression_draft: bool = False
+    """Also compress the expert scales of a separately loaded speculative draft
+    model (e.g. ERNIE 5.5's bundled DSpark draft).
+
+    Requires `mxfp4_scale_compression`. Draft experts share the target's decode
+    scratch, which is safe because draft and target forwards never overlap.
+    Draft experts on a backend other than DeepGEMM keep their scales; MTP
+    layers inside the target model stay excluded.
     """
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
@@ -585,6 +596,10 @@ class KernelConfig:
 
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)
+        if self.mxfp4_scale_compression_draft and not self.mxfp4_scale_compression:
+            raise ValueError(
+                "mxfp4_scale_compression_draft requires mxfp4_scale_compression"
+            )
         if self.mxfp4_scale_compression:
             offload = vllm_config.offload_config
             uses_uva_backend = offload.offload_backend == "uva" or (
