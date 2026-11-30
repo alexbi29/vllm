@@ -56,6 +56,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         attn_type: str,
         kv_sharing_target_layer_name: str | None,
         indexer: "Indexer | None" = None,
+        sinks: torch.Tensor | None = None,
         **mla_args,
     ) -> None:
         if any(
@@ -116,6 +117,14 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
 
         self.supports_quant_query_input = False
         self._workspace_buffer: torch.Tensor | None = None
+        # Per-head attention sink (natural-log logit, float32), folded into
+        # the softmax denominator: out *= sigmoid(lse - sink).
+        if sinks is not None:
+            assert sinks.shape == (num_heads,) and sinks.dtype == torch.float32, (
+                f"sinks must be float32 [{num_heads}], got "
+                f"{sinks.dtype} {tuple(sinks.shape)}"
+            )
+        self.sinks = sinks
 
     def forward_mqa(
         self,
@@ -257,6 +266,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             bmm1_scale=self.scale,
             bmm2_scale=1.0,
             sparse_mla_top_k=sparse_capacity,
+            sinks=self.sinks,
             kv_scale_format=self.kv_scale_format,
         )
         return out.squeeze(1)
