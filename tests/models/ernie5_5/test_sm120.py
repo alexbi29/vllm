@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""ERNIE 5.5 on SM12x: config schema, backend selection and the DSA sink."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.ernie5_5 import Ernie5_5Config
+
+PATTERN = [128] * 7 + [-2]
+
+
+def test_layer_types_follow_compress_ratios():
+    config = Ernie5_5Config(num_hidden_layers=8, compress_ratios=PATTERN)
+    assert config.layer_types == ["heavily_compressed_attention"] * 7 + [
+        "indexed_attention"
+    ]
+    assert config.compress_rates["heavily_compressed_attention"] == 128
+    # The DSpark draft rewrite keeps the derived views in step.
+    config.dspark_target_layer_ids = [5, 6, 7]
+    config.dspark_noise_token_id = 1024
+    config.to_bundled_dspark_draft()
+    assert config.layer_types == ["heavily_compressed_attention"] * 3
+
+
+@pytest.mark.parametrize(
+    ("major", "kv_dtype", "hca", "dsa"),
+    [
+        (
+            12,
+            "fp8",
+            "Ernie5_5HCAFlashInferSM120Attention",
+            "FLASHINFER_MLA_SPARSE_SM120",
+        ),
+        (
+            12,
+            "auto",
+            "Ernie5_5HCAFlashInferSM120Attention",
+            "FLASHINFER_MLA_SPARSE_SM120",
+        ),
+        (10, "fp8", "Ernie5_5HCAFlashMLAAttention", "FLASHMLA_SPARSE"),
+        (10, "auto", "Ernie5_5HCAFlashInferAttention", "FLASHMLA_SPARSE"),
+        (9, "fp8", "Ernie5_5HCAFlashMLAAttention", "FLASHMLA_SPARSE"),
+    ],
+)
+def test_attention_selection_by_capability(monkeypatch, major, kv_dtype, hca, dsa):
+    from vllm.models.ernie5_5.nvidia import attention
+
+    monkeypatch.setattr(
+        attention.current_platform,
+        "get_device_capability",
+        lambda: SimpleNamespace(major=major, minor=0),
+    )
+    assert attention.select_ernie5_5_hca_cls(kv_dtype).__name__ == hca
+    backend = attention.select_dsa_backend()
+    assert backend.get_name() == dsa
+    assert backend.supports_sink()
+
+
+def _dequant_fp8_ds_mla(rows: torch.Tensor) -> torch.Tensor:
+    """[N, 656] uint8 rows: 512 FP8 NoPE, 4 FP32 scales, 64 BF16 RoPE."""
+    n = rows.shape[0]
+    nope = rows[:, :512].contiguous().view(torch.float8_e4m3fn).float()
+    scales = rows[:, 512:528].contiguous().view(torch.float32)
+    rope = rows[:, 528:656].contiguous().view(torch.bfloat16).float()
+    nope = (nope.view(n, 4, 128) * scales[:, :, None]).view(n, 512)
+    return torch.cat([nope, rope], dim=-1)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() is None
+    or current_platform.get_device_capability().major != 12,
+    reason="FlashInfer's packed sparse MLA kernels are SM12x only",
+)
+@pytest.mark.parametrize("num_heads", [32, 64])
+def test_flashinfer_sm120_sparse_mla_applies_sink(num_heads):
+    """The SM120 DSA path with a sink matches a dequantized reference."""
+    from vllm import _custom_ops as ops
+    from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+        FlashInferMLASparseSM120Impl,
+    )
+
+    if not has_flashinfer_sparse_mla_sm120():
+        pytest.skip("FlashInfer without the SM120 sparse MLA API")
+    torch.manual_seed(0)
+    device = "cuda"
+    num_pages, page, topk, num_tokens = 6, 64, 2176, 5
+    num_kv = num_pages * page
+    kv_c = torch.randn(num_kv, 512, device=device, dtype=torch.bfloat16)
+    k_pe = torch.randn(num_kv, 64, device=device, dtype=torch.bfloat16)
+    cache = torch.zeros(num_pages, page, 656, device=device, dtype=torch.uint8)
+    ops.concat_and_cache_mla(
+        kv_c,
+        k_pe,
+        cache,
+        torch.arange(num_kv, device=device),
+        kv_cache_dtype="fp8_ds_mla",
+        scale=torch.ones(1, device=device),
+    )
+    q = torch.randn(num_tokens, num_heads, 576, device=device, dtype=torch.bfloat16)
+    # Rows of distinct slots, shorter than topk, padded with -1 like the
+    # merged indexer + window rows of ERNIE's DSA layers.
+    indices = torch.full((num_tokens, topk), -1, device=device, dtype=torch.int32)
+    lengths = [1, 17, 128, 200, num_kv]
+    for t, n in enumerate(lengths):
+        indices[t, :n] = torch.randperm(num_kv, device=device)[:n].int()
+    sinks = torch.randn(num_heads, device=device, dtype=torch.float32)
+    scale = 576**-0.5
+
+    impl = FlashInferMLASparseSM120Impl.__new__(FlashInferMLASparseSM120Impl)
+    impl.num_heads = num_heads
+    impl.kv_lora_rank = 512
+    impl.qk_nope_head_dim = 192
+    impl.qk_rope_head_dim = 64
+    impl.scale = scale
+    impl.kv_scale_format = "pow2_fp32"
+    impl._workspace_buffer = None
+    impl.sinks = None
+    out_plain = impl._run_mqa_kernel(q, cache, indices).float()
+    impl.sinks = sinks
+    out_sink = impl._run_mqa_kernel(q, cache, indices).float()
+
+    kv = _dequant_fp8_ds_mla(cache.view(num_kv, 656))
+    natural_err, log2_err = 0.0, 0.0
+    for t, n in enumerate(lengths):
+        k = kv[indices[t, :n].long()]
+        scores = (q[t].float() @ k.T) * scale
+        lse = torch.logsumexp(scores, dim=1, keepdim=True)
+        ref_plain = torch.exp(scores - lse) @ k[:, :512]
+        # The sink adds exp(sink) to the denominator only (natural log).
+        keep = torch.sigmoid(lse - sinks[:, None])
+        # The same sink misread as a base-2 logit.
+        keep_log2 = torch.sigmoid(lse - sinks[:, None] * math.log(2))
+        # FP8 Q in the kernel bounds the agreement at a few percent.
+        for out, ref in ((out_plain[t], ref_plain), (out_sink[t], ref_plain * keep)):
+            err = (out - ref).norm() / ref.norm()
+            assert err < 5e-2, f"row {t} ({n} keys): relative error {err:.4f}"
+        natural_err += (out_sink[t] - ref_plain * keep).norm().item()
+        log2_err += (out_sink[t] - ref_plain * keep_log2).norm().item()
+    assert natural_err < 0.5 * log2_err, (natural_err, log2_err)
+    # The sink must change the result, not just stay within tolerance of it.
+    changed = (out_sink - out_plain).norm() / out_plain.norm()
+    assert changed > 0.1, f"sink moved the output by only {changed:.4f}"
