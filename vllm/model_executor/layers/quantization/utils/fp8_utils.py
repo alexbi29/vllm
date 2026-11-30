@@ -29,7 +29,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.deep_gemm import (
     get_tma_aligned_size,
     is_deep_gemm_e8m0_used,
@@ -152,6 +152,8 @@ def _silu_mul_quant_fp8_packed_kernel(
     clamp_limit,
     alpha,
     beta,
+    situ_beta,
+    situ_linear_beta,
     N: tl.constexpr,
     GROUPS_PER_ROW: tl.constexpr,
     PACKS_PER_ROW: tl.constexpr,
@@ -164,6 +166,8 @@ def _silu_mul_quant_fp8_packed_kernel(
     EXPERT_ALIGNMENT: tl.constexpr,
     INDEXED_ROWS: tl.constexpr,
     RELU2: tl.constexpr = False,
+    SITU: tl.constexpr = False,
+    SITU_CLAMP_UP: tl.constexpr = False,
 ):
     GROUPS_PER_PACK: tl.constexpr = 4
     hidden_size: tl.constexpr = N if RELU2 else N // 2
@@ -241,10 +245,23 @@ def _silu_mul_quant_fp8_packed_kernel(
                 gate = tl.minimum(gate, clamp_limit)
                 up = tl.clamp(up, -clamp_limit, clamp_limit)
 
-            # Unified gated activation: silu == swigluoai with alpha=1, beta=0.
-            #   glu = gate * sigmoid(alpha * gate); y = (up + beta) * glu
-            glu = gate / (1.0 + tl.exp(-gate * alpha))
-            y = (up + beta) * glu
+            if SITU:
+                # csrc situ_and_mul, term for term (sigmoid(g) = (1 + tanh(g/2))/2):
+                #   gate_out = (beta/2) * tanh(g/beta) * (1 + tanh(g/2))
+                #   up_out = linear_beta * tanh(u/linear_beta), or u without it
+                gate_out = (
+                    (0.5 * situ_beta)
+                    * tldevice.tanh(gate * (1.0 / situ_beta))
+                    * (1.0 + tldevice.tanh(gate * 0.5))
+                )
+                if SITU_CLAMP_UP:
+                    up = situ_linear_beta * tldevice.tanh(up * (1.0 / situ_linear_beta))
+                y = gate_out * up
+            else:
+                # Unified gated activation: silu == swigluoai with alpha=1, beta=0.
+                #   glu = gate * sigmoid(alpha * gate); y = (up + beta) * glu
+                glu = gate / (1.0 + tl.exp(-gate * alpha))
+                y = (up + beta) * glu
             # Round through bf16 to match unfused precision path
             y = y.to(tl.bfloat16).to(tl.float32)
 
@@ -294,8 +311,13 @@ def silu_mul_quant_fp8_packed_triton(
     expert_alignment: int = 0,
     relu2: bool = False,
     row_indices: torch.Tensor | None = None,
+    situ_betas: tuple[float, float | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse activation and FP8 quantization, optionally skipping expert padding.
+
+    The activation is SiLU (or SwiGLU-OAI through `alpha`/`beta`), or SiTU
+    when `situ_betas = (beta, linear_beta)` is given (`linear_beta` None or
+    <= 0 leaves `up` unclamped), computed as csrc's `situ_and_mul`.
 
     `expert_ends` uses DeepGEMM's prefix-sum layout: each entry is the
     exclusive end of an expert's live rows, including earlier alignment gaps.
@@ -314,6 +336,7 @@ def silu_mul_quant_fp8_packed_triton(
         assert row_indices.ndim == 1 and row_indices.is_contiguous()
         assert row_indices.dtype == torch.int32 and row_indices.device == input.device
     assert not (relu2 and (clamp_limit is not None or alpha != 1.0 or beta != 0.0))
+    assert not (relu2 and situ_betas is not None)
 
     M, N = input.shape
     hidden_size = N if relu2 else N // 2
@@ -375,6 +398,10 @@ def silu_mul_quant_fp8_packed_triton(
         assert expert_alignment == 0
 
     has_clamp = clamp_limit is not None
+    situ_beta, situ_linear_beta = situ_betas if situ_betas is not None else (1.0, None)
+    situ_clamp_up = situ_linear_beta is not None and situ_linear_beta > 0
+    if situ_betas is not None:
+        assert not has_clamp, "SiTU takes no clamp_limit"
     _silu_mul_quant_fp8_packed_kernel[grid](
         input,
         output_q,
@@ -388,6 +415,8 @@ def silu_mul_quant_fp8_packed_triton(
         clamp_limit if has_clamp else 0.0,
         alpha,
         beta,
+        situ_beta,
+        situ_linear_beta if situ_clamp_up else 1.0,
         N=N,
         GROUPS_PER_ROW=groups_per_row,
         PACKS_PER_ROW=packs_per_row,
@@ -400,6 +429,8 @@ def silu_mul_quant_fp8_packed_triton(
         EXPERT_ALIGNMENT=expert_alignment,
         RELU2=relu2,
         INDEXED_ROWS=row_indices is not None,
+        SITU=situ_betas is not None,
+        SITU_CLAMP_UP=situ_clamp_up,
         num_warps=num_warps,
         num_stages=num_stages,
     )
