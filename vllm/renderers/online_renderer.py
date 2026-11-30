@@ -862,6 +862,13 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Copied from GenerateBaseServing._preprocess_chat."""
+        from vllm.models.ernie5_5.hooks import (
+            ERNIE5_MODEL_TYPE,
+            with_parallel_tool_calls_option,
+        )
+
+        if self.model_config.hf_config.model_type == ERNIE5_MODEL_TYPE:
+            with_parallel_tool_calls_option(request)
         renderer = self.renderer
         renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)

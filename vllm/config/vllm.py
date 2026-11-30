@@ -108,6 +108,8 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "AliceAIForCausalLM",
         "BeamForCausalLM",
         "DeepseekV32MTPModel",
+        "Ernie5_5MoeMTPModel",
+        "Ernie5_5_MoeForCausalLM",
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForConditionalGeneration",

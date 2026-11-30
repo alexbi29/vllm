@@ -97,6 +97,7 @@ _TEXT_GENERATION_MODELS = {
         "DeepseekV32ForCausalLM",
     ),
     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
+    "Ernie5_5_MoeForCausalLM": ("vllm.models.ernie5_5.nvidia", "Ernie5_5ForCausalLM"),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
@@ -714,6 +715,11 @@ _SPECULATIVE_DECODING_MODELS = {
     "MuseGlimmerAssistantModel": ("qwen3_dflash", "DFlashQwen3ForCausalLM"),
     "DFlashMuseGlimmerAssistantModel": ("qwen3_dflash", "DFlashQwen3ForCausalLM"),
     "DSparkDraftModel": ("vllm.models.deepseek_v4", "DSparkDeepseekV4ForCausalLM"),
+    "Ernie5_5MoeMTPModel": ("vllm.models.ernie5_5.nvidia", "Ernie5_5MTP"),
+    "Ernie5_5_MoeDSparkDraftModel": (
+        "vllm.models.ernie5_5.nvidia",
+        "Ernie5_5DSparkForCausalLM",
+    ),
     "DSparkV41DraftModel": (
         "vllm.models.deepseek_v41",
         "DSparkDeepseekV4ForCausalLM",
