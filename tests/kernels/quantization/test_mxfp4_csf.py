@@ -110,6 +110,34 @@ def test_compression_excludes_draft_tags_and_shifted_mtp_layers(nested):
         assert not should_compress_mxfp4_scales(layer)
 
 
+def test_draft_compression_is_opt_in():
+    from types import SimpleNamespace
+
+    from transformers import PreTrainedConfig
+
+    from vllm.compilation.backends import set_model_tag
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+        should_compress_mxfp4_scales,
+    )
+
+    config = VllmConfig()
+    config.kernel_config.mxfp4_scale_compression = True
+    hf_config = PreTrainedConfig(num_hidden_layers=3)
+    config.model_config = SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config)
+    layer = SimpleNamespace(layer_name="model.layers.0.ffn.experts")
+    with set_current_vllm_config(config):
+        with set_model_tag("dspark_head"):
+            assert not should_compress_mxfp4_scales(layer)
+        config.kernel_config.mxfp4_scale_compression_draft = True
+        for tag in ("dspark_head", "dflash_head", "eagle_head", "draft_model"):
+            with set_model_tag(tag):
+                assert should_compress_mxfp4_scales(layer)
+        # Other auxiliary models stay excluded.
+        with set_model_tag("medusa_head"):
+            assert not should_compress_mxfp4_scales(layer)
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("backend", ["auto", "uva"])
 @pytest.mark.parametrize("uva_available,disable_uva", [(False, False), (True, True)])
