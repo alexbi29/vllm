@@ -559,6 +559,53 @@ def prims_ts_sparse_mla_format_error(kv_cache_format: str) -> str | None:
 
 
 @functools.cache
+@functools.cache
+def cache_flashinfer_sparse_mla_sm120_store_path() -> bool:
+    """Stop FlashInfer re-resolving its SM120 sparse MLA calibration path.
+
+    Outside CUDA graph capture, every sparse MLA call refreshes FlashInfer's
+    calibration store, and each refresh calls
+    `default_cache_path().expanduser().resolve()`, an lstat per path component.
+    Attention layers run eagerly between graph segments, so this is paid per
+    layer per step (~80 us of host time a call with FlashInfer 0.7.4). The
+    store's change detection, one stat of the store file, is unchanged; only
+    the resolved path is cached, per `FLASHINFER_AUTOTUNE_DIR` value.
+
+    Returns whether the cache is installed. A FlashInfer without these
+    internals is left alone.
+    """
+    try:
+        import pathlib
+
+        from flashinfer.mla._sparse_mla_sm120 import _calibration
+    except ImportError:
+        return False
+    default_cache_path = getattr(_calibration, "default_cache_path", None)
+    if default_cache_path is None or not hasattr(_calibration, "_activate_store"):
+        return False
+
+    class _ResolvedPath(type(pathlib.Path())):  # type: ignore[misc]
+        # Already absolute and resolved: skip the per-call filesystem walk.
+        def expanduser(self):
+            return self
+
+        def resolve(self, strict: bool = False):
+            return self
+
+    resolved: dict[str | None, pathlib.Path] = {}
+
+    def cached_default_cache_path() -> pathlib.Path:
+        key = os.getenv("FLASHINFER_AUTOTUNE_DIR")
+        path = resolved.get(key)
+        if path is None:
+            path = _ResolvedPath(default_cache_path().expanduser().resolve())
+            resolved[key] = path
+        return path
+
+    _calibration.default_cache_path = cached_default_cache_path
+    return True
+
+
 def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool:
     """Return whether FlashInfer ships an SM120 DSV4 decode specialization.
 
