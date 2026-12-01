@@ -207,3 +207,27 @@ def test_sm120_backends_accept_adaptive_verification(monkeypatch):
         DeepseekSparseSWAMetadataBuilder,
     ):
         assert builder.get_varlen_cudagraph_max_query_len(cfg, None) == 8
+
+
+def test_hca_blocks_take_multiples_of_256(monkeypatch):
+    """The SM120 HCA backend runs any multiple of 256 tokens per block; the
+    knob moves only the HCA spec's block size."""
+    from vllm.models.ernie5_5.nvidia import attention
+    from vllm.v1.attention.backend import MultipleOf
+
+    backend = attention.Ernie5_5HCAFlashInferSM120Attention.backend_cls
+    assert backend is attention.Ernie5_5HCAFlashInferSM120Backend
+    assert backend.get_name() == "FLASHINFER_MLA_SPARSE_DSV4"
+    (sizes,) = backend.get_supported_kernel_block_sizes()
+    assert isinstance(sizes, MultipleOf) and sizes.base == 256
+
+    spec = SimpleNamespace(block_size=256, page_size_bytes=1728)
+    layer_config = SimpleNamespace(spec=spec)
+    monkeypatch.setattr(
+        attention.dataclasses,
+        "replace",
+        lambda obj, **kw: SimpleNamespace(**{**vars(obj), **kw}),
+    )
+    assert attention.hca_page(layer_config, 1024).spec.block_size == 1024
+    with pytest.raises(ValueError, match="multiple of 256"):
+        attention.hca_page(layer_config, 640)
