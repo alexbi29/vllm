@@ -53,6 +53,21 @@ def test_bundled_dspark_tokens_default_to_block_size(method, model, tokens, expe
     assert spec.num_speculative_tokens == expected
 
 
+def test_bundled_dspark_tokens_ignore_other_targets():
+    """The hook runs for every speculative config: a non-ERNIE target (here a
+    mock whose attributes are all truthy) keeps its token count."""
+    from unittest.mock import MagicMock
+
+    spec = SimpleNamespace(
+        method="dspark",
+        model=None,
+        num_speculative_tokens=None,
+        target_model_config=MagicMock(),
+    )
+    default_bundled_dspark_tokens(spec)
+    assert spec.num_speculative_tokens is None
+
+
 def _index_names(ckpt: str) -> list[str]:
     with open(os.path.join(ckpt, "model.safetensors.index.json")) as f:
         return list(json.load(f)["weight_map"])
