@@ -168,3 +168,42 @@ def test_flashinfer_sm120_sparse_mla_applies_sink(num_heads):
     # The sink must change the result, not just stay within tolerance of it.
     changed = (out_sink - out_plain).norm() / out_plain.norm()
     assert changed > 0.1, f"sink moved the output by only {changed:.4f}"
+
+
+def test_sm120_backends_accept_adaptive_verification(monkeypatch):
+    """Adaptive verification trims verify requests on device: the SM120 DSA
+    indexer takes flattened single-token rows, and the SWA and sparse MLA
+    builders replay decode graphs of any per-request split up to 1 + drafts."""
+    from vllm.v1.attention.backends.mla import indexer
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+        FlashInferMLASparseSM120Backend,
+        FlashInferMLASparseSM120MetadataBuilder,
+    )
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    monkeypatch.setattr(indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        indexer.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 120,
+    )
+    monkeypatch.setattr(indexer, "has_deep_gemm", lambda: True)
+    assert indexer._supports_flattened_device_query_lens()
+    assert indexer.DeepseekV32IndexerBackend.supports_device_cpu_query_lens_mismatch()
+
+    assert (
+        FlashInferMLASparseSM120Backend.get_builder_cls()
+        is FlashInferMLASparseSM120MetadataBuilder
+    )
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=7, max_num_new_slots_for_drafting=0
+        )
+    )
+    for builder in (
+        FlashInferMLASparseSM120MetadataBuilder,
+        DeepseekSparseSWAMetadataBuilder,
+    ):
+        assert builder.get_varlen_cudagraph_max_query_len(cfg, None) == 8

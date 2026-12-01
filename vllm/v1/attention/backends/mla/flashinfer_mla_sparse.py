@@ -204,6 +204,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
     def get_name() -> str:
         return "FLASHINFER_MLA_SPARSE_SM120"
 
+    @staticmethod
+    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
+        return FlashInferMLASparseSM120MetadataBuilder
+
     @classmethod
     def supports_hisparse(cls) -> bool:
         return False
@@ -224,10 +228,6 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
         )
 
         return FlashInferMLASparseSM120Impl
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
-        return FlashInferMLASparseSM120MetadataBuilder
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
@@ -325,9 +325,10 @@ class FlashInferMLASparseSM120MetadataBuilder(FlashInferMLASparseMetadataBuilder
         vllm_config: VllmConfig,
         kv_cache_spec: KVCacheSpec,
     ) -> int | None:
-        # The SM120 impl runs each query token as its own one-token request, and
-        # its per-token request ids come from the device query_start_loc, so
-        # variable query lengths per request are graph-safe.
+        # Decode runs every token as its own query over its own top-k, mapped to
+        # its request through the device request boundaries (req_id_per_token),
+        # so a graph replays any per-request split; prefill metadata is not
+        # graph-safe.
         return max_decode_query_len(vllm_config)
 
 
