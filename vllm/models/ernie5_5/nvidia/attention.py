@@ -55,6 +55,7 @@ from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
+    DeepseekV4FlashInferMLASparseBackend,
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
@@ -565,10 +566,53 @@ class Ernie5_5HCAFlashMLAAttention(
     """HCA layer on FlashMLA sparse MLA (`fp8_ds_mla` KV cache)."""
 
 
+class Ernie5_5HCAFlashInferSM120Backend(DeepseekV4FlashInferMLASparseBackend):
+    """FlashInfer's SM120 sparse MLA for HCA layers on any multiple of 256
+    tokens per block.
+
+    The kernels address compressed entries through the cache tensor's own
+    block shape and stride, and the compressor writes through the slot
+    mapping, so a larger block only changes how many compressed entries
+    each block holds. Keeps the parent name, which shared code keys on.
+    """
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        return [MultipleOf(256)]
+
+
+def hca_page(layer_config: KVCacheLayerConfig, block_size: int) -> KVCacheLayerConfig:
+    """Put an HCA cache on `block_size`-token pages.
+
+    At 128x compression a 256-token page holds two entries per layer, so the
+    37 HCA layers fill about a fifth of the pool block that every group
+    shares, and a long request spends one pool block per 256 tokens on them
+    next to one per 64 tokens on the DSA group. 1,024-token pages still fit
+    the pool block and cut the HCA group's share of blocks fourfold.
+    """
+    if block_size % 256:
+        raise ValueError(
+            f"VLLM_ERNIE5_5_HCA_BLOCK_SIZE must be a multiple of 256, got {block_size}"
+        )
+    return dataclasses.replace(
+        layer_config,
+        spec=dataclasses.replace(layer_config.spec, block_size=block_size),
+    )
+
+
 class Ernie5_5HCAFlashInferSM120Attention(
     Ernie5_5HCAAttentionMixin, DeepseekV4FlashInferSM120Attention
 ):
     """HCA layer on FlashInfer's SM120 sparse MLA kernels (SM12x)."""
+
+    backend_cls = Ernie5_5HCAFlashInferSM120Backend
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        block_size = envs.VLLM_ERNIE5_5_HCA_BLOCK_SIZE
+        if layer_config is None or not block_size:
+            return layer_config
+        return hca_page(layer_config, block_size)
 
 
 def select_ernie5_5_hca_cls(kv_cache_dtype: str) -> type[DeepseekV4Attention]:
