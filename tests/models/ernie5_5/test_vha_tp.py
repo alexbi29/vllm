@@ -61,7 +61,7 @@ def _vha_tp_worker(
 @pytest.mark.parametrize("bf16_reduce", [False, True])
 def test_vha_tp_matches_folded_mix(world_size, num_tokens, bf16_reduce):
     """Low-rank TP mixing with an all-reduce matches the TP=1 `m @ o`, also
-    with the opt-in BF16 reduce (VLLM_ERNIE5_5_VHA_BF16_REDUCE)."""
+    with the opt-in BF16 reduce (`ernie5_5_vha_bf16_reduce`)."""
     from vllm.utils.network_utils import get_open_port
 
     if torch.accelerator.device_count() < world_size:

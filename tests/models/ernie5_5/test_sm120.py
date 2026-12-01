@@ -235,8 +235,8 @@ def test_hca_blocks_take_multiples_of_256(monkeypatch):
 
 @pytest.mark.parametrize("row_aligned", [False, True])
 def test_dsa_backend_block_alignment(monkeypatch, row_aligned):
-    """Row-aligned DSA pool blocks align to one cache row, else the parent's
-    64-row page."""
+    """`ernie5_5_dsa_row_aligned` selects a DSA backend that aligns pool blocks
+    to one cache row; otherwise the parent's 64-row page."""
     from vllm.models.ernie5_5.nvidia import attention
     from vllm.v1.attention.backends.mla import flashinfer_mla_sparse
 
@@ -245,13 +245,37 @@ def test_dsa_backend_block_alignment(monkeypatch, row_aligned):
         "get_device_capability",
         lambda: SimpleNamespace(major=12, minor=0),
     )
-    monkeypatch.setattr(attention.envs, "VLLM_ERNIE5_5_DSA_ROW_ALIGNED", row_aligned)
     align = lambda spec, rows: rows  # noqa: E731
     monkeypatch.setattr(attention, "align_blocks_to_rows", align)
     monkeypatch.setattr(flashinfer_mla_sparse, "align_blocks_to_rows", align)
-    backend = attention.select_dsa_backend()
+    backend = attention.select_dsa_backend(row_aligned)
     assert backend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
+    assert issubclass(backend, attention.FlashInferMLASparseSM120Backend)
     assert backend.customize_spec(None) == (1 if row_aligned else 64)
+
+
+@pytest.mark.parametrize("block_size", [-256, 300])
+def test_hca_block_size_config_validation(block_size):
+    from vllm.config import VllmConfig
+    from vllm.config.kernel import KernelConfig
+
+    kernel_config = KernelConfig(ernie5_5_hca_block_size=block_size)
+    with pytest.raises(ValueError, match="multiple of 256"):
+        kernel_config.set_platform_defaults(VllmConfig())
+
+
+def test_ernie_kernel_config_is_part_of_the_compile_hash():
+    """The options change compiled graphs or KV layouts, so they key the cache."""
+    from vllm.config.kernel import KernelConfig
+
+    base = KernelConfig().compile_factors()
+    for field, value in (
+        ("ernie5_5_embed_tokens_host", True),
+        ("ernie5_5_vha_bf16_reduce", True),
+        ("ernie5_5_hca_block_size", 1024),
+        ("ernie5_5_dsa_row_aligned", True),
+    ):
+        assert KernelConfig(**{field: value}).compile_factors() != base, field
 
 
 @pytest.mark.skipif(
