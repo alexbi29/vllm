@@ -116,3 +116,25 @@ def test_sm120_mxfp4_indexer_gate(monkeypatch, model_type):
     else:
         with pytest.raises(ValueError, match="sm_120"):
             indexer.dsa_indexer_uses_fp4(cfg)
+
+
+def test_row_aligned_dsa_blocks_drop_the_page_padding():
+    # Aligned to one 656 B row instead of a 64-row page, the DSA group's
+    # 278,016 B sets a 278,144 B block instead of seven MLA pages (293,888 B);
+    # the sliding-window split stays 7+6+6+6+6+6.
+    row = 656
+    groups = _ernie_groups(4352)
+    dsa = groups[-1]
+    groups[-1] = KVCacheGroup(
+        {
+            name: _Spec(spec.page_size_bytes, row if spec.alignment > 1 else 1)
+            for name, spec in dsa.kv_cache_specs.items()
+        },
+        manager_config=dsa.manager_config,
+        block_size=dsa.block_size,
+    )
+    split = split_wide_kv_cache_groups(groups)
+    block = round_up(max(g.page_size_bytes for g in split), row)
+    assert block == 278_144 < 7 * MLA_PAGE
+    swa = [g for g in split if g.manager_config == "swa"]
+    assert [len(g.kv_cache_specs) for g in swa] == [7, 6, 6, 6, 6, 6]
