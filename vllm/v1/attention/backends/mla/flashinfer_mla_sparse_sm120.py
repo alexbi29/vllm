@@ -98,13 +98,17 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             )
         self.kv_scale_format = _kv_scale_format_for_model(model_type)
 
-        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+        from vllm.utils.flashinfer import (
+            cache_flashinfer_sparse_mla_sm120_store_path,
+            has_flashinfer_sparse_mla_sm120,
+        )
 
         if not has_flashinfer_sparse_mla_sm120():
             raise RuntimeError(
                 "FLASHINFER_MLA_SPARSE_SM120 requires FlashInfer's "
                 "sparse MLA decode API."
             )
+        cache_flashinfer_sparse_mla_sm120_store_path()
         assert self.topk_indices_buffer is not None
 
         self.supports_quant_query_input = False
