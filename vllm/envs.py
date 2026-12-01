@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_ERNIE5_5_EMBED_TOKENS_HOST: bool = False
     VLLM_ERNIE5_5_VHA_BF16_REDUCE: bool = False
     VLLM_ERNIE5_5_HCA_BLOCK_SIZE: int = 0
+    VLLM_ERNIE5_5_DSA_ROW_ALIGNED: bool = False
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -807,6 +808,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers, a multiple of 256. 0 keeps the scheduler block size.
     "VLLM_ERNIE5_5_HCA_BLOCK_SIZE": lambda: int(
         os.environ.get("VLLM_ERNIE5_5_HCA_BLOCK_SIZE", "0")
+    ),
+    # ERNIE 5.5 on SM12x: align KV pool blocks to one 656 B row of the DSA
+    # sparse MLA cache instead of its 64-row page.
+    "VLLM_ERNIE5_5_DSA_ROW_ALIGNED": lambda: (
+        os.environ.get("VLLM_ERNIE5_5_DSA_ROW_ALIGNED", "0") == "1"
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (

@@ -89,7 +89,8 @@ from vllm.v1.attention.backends.mla.indexer import (
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
 )
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.attention.backends.mla.sparse_utils import align_blocks_to_rows
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .flashindexer import FLASHINDEXER_TOPK_HEADS, flashindexer_context
@@ -1072,6 +1073,28 @@ class Ernie5_5MLAAttention(MLAAttention):
         return dsa_page(super().get_kv_cache_config(vllm_config))
 
 
+class Ernie5_5FlashInferMLASparseSM120Backend(FlashInferMLASparseSM120Backend):
+    """FlashInfer's SM120 sparse MLA for the DSA layers, optionally on row-aligned
+    pool blocks.
+
+    The parent aligns pool blocks to its 64-row kernel pages (41,984 B), and
+    the DSA group (six MLA pages plus six indexer pages, 278,016 B with the
+    MXFP4 indexer) then sets the pool block to seven MLA pages: 5.4% of every
+    block is padding. With `VLLM_ERNIE5_5_DSA_ROW_ALIGNED`, blocks align to one
+    656 B row instead. The kernels then see one-row pages (see
+    `FlashInferMLASparseSM120Impl`): prefill addresses flat rows either way,
+    and decode switches to the runtime page-size kernels, which accumulate
+    2-64-token batches in a different split order (BF16-rounding-level).
+    Keeps the parent name, which shared code keys on.
+    """
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if not envs.VLLM_ERNIE5_5_DSA_ROW_ALIGNED:
+            return super().customize_spec(spec)
+        return align_blocks_to_rows(spec, 1)
+
+
 def select_dsa_backend() -> type[AttentionBackend]:
     """The sink-capable sparse MLA backend for this GPU.
 
@@ -1080,7 +1103,7 @@ def select_dsa_backend() -> type[AttentionBackend]:
     """
     capability = current_platform.get_device_capability()
     if capability is not None and capability.major == 12:
-        return FlashInferMLASparseSM120Backend
+        return Ernie5_5FlashInferMLASparseSM120Backend
     return Ernie5_5FlashMLASparseBackend
 
 
@@ -1097,7 +1120,7 @@ def indexer_prefill_rows(vllm_config: VllmConfig) -> int:
     and a step's prefills are only scored in more chunks when their contexts
     together exceed it.
     """
-    if select_dsa_backend() is FlashInferMLASparseSM120Backend:
+    if issubclass(select_dsa_backend(), FlashInferMLASparseSM120Backend):
         return 2 * vllm_config.model_config.max_model_len
     return get_max_prefill_buffer_size(vllm_config)
 
