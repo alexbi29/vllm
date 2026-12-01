@@ -225,11 +225,16 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
             ),
         )
+        # Flat-row indices address the same bytes under any page size. 64-row
+        # pages select the SM120 decode kernels' fixed-page instantiations;
+        # blocks that are not whole 64-row pages apart (row-aligned pool blocks)
+        # leave a row count those pages cannot tile, so one-row pages, which
+        # the runtime page-size kernels take, view them instead.
+        page_rows = 64 if kv_rows.shape[0] % 64 == 0 else 1
         return (
             self._run_mqa_kernel(
                 q,
-                # The SM120 kernels are built for 64-row pages only.
-                kv_rows.view(-1, 64, kv_rows.shape[-1]),
+                kv_rows.view(-1, page_rows, kv_rows.shape[-1]),
                 topk_indices_physical,
             ),
             None,
