@@ -7,7 +7,7 @@
 import copy
 import dataclasses
 import functools
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
@@ -139,7 +139,9 @@ class VHAPostMix(nn.Module):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
-        self.bf16_reduce = envs.VLLM_ERNIE5_5_VHA_BF16_REDUCE
+        self.bf16_reduce = (
+            get_current_vllm_config().kernel_config.ernie5_5_vha_bf16_reduce
+        )
         num_local_heads = num_heads // self.tp_size
         self.U = nn.Parameter(torch.zeros(num_local_heads, rank), requires_grad=False)
         self.V = nn.Parameter(torch.zeros(num_local_heads, rank), requires_grad=False)
@@ -593,7 +595,7 @@ def hca_page(layer_config: KVCacheLayerConfig, block_size: int) -> KVCacheLayerC
     """
     if block_size % 256:
         raise ValueError(
-            f"VLLM_ERNIE5_5_HCA_BLOCK_SIZE must be a multiple of 256, got {block_size}"
+            f"ernie5_5_hca_block_size must be a multiple of 256, got {block_size}"
         )
     return dataclasses.replace(
         layer_config,
@@ -610,7 +612,7 @@ class Ernie5_5HCAFlashInferSM120Attention(
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         layer_config = super().get_kv_cache_config(vllm_config)
-        block_size = envs.VLLM_ERNIE5_5_HCA_BLOCK_SIZE
+        block_size = vllm_config.kernel_config.ernie5_5_hca_block_size
         if layer_config is None or not block_size:
             return layer_config
         return hca_page(layer_config, block_size)
@@ -1080,29 +1082,41 @@ class Ernie5_5FlashInferMLASparseSM120Backend(FlashInferMLASparseSM120Backend):
     The parent aligns pool blocks to its 64-row kernel pages (41,984 B), and
     the DSA group (six MLA pages plus six indexer pages, 278,016 B with the
     MXFP4 indexer) then sets the pool block to seven MLA pages: 5.4% of every
-    block is padding. With `VLLM_ERNIE5_5_DSA_ROW_ALIGNED`, blocks align to one
-    656 B row instead. The kernels then see one-row pages (see
+    block is padding. With `row_aligned` (`--kernel-config
+    '{"ernie5_5_dsa_row_aligned": true}'`), blocks align to one 656 B row
+    instead. The kernels then see one-row pages (see
     `FlashInferMLASparseSM120Impl`): prefill addresses flat rows either way,
     and decode switches to the runtime page-size kernels, which accumulate
     2-64-token batches in a different split order (BF16-rounding-level).
     Keeps the parent name, which shared code keys on.
     """
 
+    row_aligned: ClassVar[bool] = False
+
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if not envs.VLLM_ERNIE5_5_DSA_ROW_ALIGNED:
+        if not cls.row_aligned:
             return super().customize_spec(spec)
         return align_blocks_to_rows(spec, 1)
 
 
-def select_dsa_backend() -> type[AttentionBackend]:
+class Ernie5_5RowAlignedFlashInferMLASparseSM120Backend(
+    Ernie5_5FlashInferMLASparseSM120Backend
+):
+    row_aligned: ClassVar[bool] = True
+
+
+def select_dsa_backend(row_aligned: bool = False) -> type[AttentionBackend]:
     """The sink-capable sparse MLA backend for this GPU.
 
     FlashMLA's sparse kernels are SM90/SM100 only; SM12x uses FlashInfer's
     packed SM120 kernels, which take the same `fp8_ds_mla` cache and sink.
+    `row_aligned` applies to SM12x only.
     """
     capability = current_platform.get_device_capability()
     if capability is not None and capability.major == 12:
+        if row_aligned:
+            return Ernie5_5RowAlignedFlashInferMLASparseSM120Backend
         return Ernie5_5FlashInferMLASparseSM120Backend
     return Ernie5_5FlashMLASparseBackend
 
@@ -1231,7 +1245,9 @@ class Ernie5_5DSAAttention(nn.Module):
             torch.empty(self.num_local_heads, dtype=torch.float32), requires_grad=False
         )
 
-        dsa_backend = select_dsa_backend()
+        dsa_backend = select_dsa_backend(
+            vllm_config.kernel_config.ernie5_5_dsa_row_aligned
+        )
         _check_sink_backend(
             dsa_backend,
             self.kv_lora_rank + self.qk_rope_head_dim,

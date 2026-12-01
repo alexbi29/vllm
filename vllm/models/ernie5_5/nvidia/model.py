@@ -11,7 +11,6 @@ from itertools import islice
 import torch
 from torch import nn
 
-import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
@@ -798,6 +797,7 @@ class Ernie5_5ForCausalLM(
         super().__init__()
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.embed_tokens_host = vllm_config.kernel_config.ernie5_5_embed_tokens_host
         self.model = Ernie5_5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -863,7 +863,7 @@ class Ernie5_5ForCausalLM(
         fold_vha(self)
         self.model.finalize_mhc_broadcast_weights()
         setup_fused_topk(self)
-        if envs.VLLM_ERNIE5_5_EMBED_TOKENS_HOST and isinstance(
+        if self.embed_tokens_host and isinstance(
             self.model.embed_tokens, VocabParallelEmbedding
         ):
             move_embedding_to_host(self.model.embed_tokens)
