@@ -231,3 +231,73 @@ def test_hca_blocks_take_multiples_of_256(monkeypatch):
     assert attention.hca_page(layer_config, 1024).spec.block_size == 1024
     with pytest.raises(ValueError, match="multiple of 256"):
         attention.hca_page(layer_config, 640)
+
+
+@pytest.mark.parametrize("row_aligned", [False, True])
+def test_dsa_backend_block_alignment(monkeypatch, row_aligned):
+    """Row-aligned DSA pool blocks align to one cache row, else the parent's
+    64-row page."""
+    from vllm.models.ernie5_5.nvidia import attention
+    from vllm.v1.attention.backends.mla import flashinfer_mla_sparse
+
+    monkeypatch.setattr(
+        attention.current_platform,
+        "get_device_capability",
+        lambda: SimpleNamespace(major=12, minor=0),
+    )
+    monkeypatch.setattr(attention.envs, "VLLM_ERNIE5_5_DSA_ROW_ALIGNED", row_aligned)
+    align = lambda spec, rows: rows  # noqa: E731
+    monkeypatch.setattr(attention, "align_blocks_to_rows", align)
+    monkeypatch.setattr(flashinfer_mla_sparse, "align_blocks_to_rows", align)
+    backend = attention.select_dsa_backend()
+    assert backend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
+    assert backend.customize_spec(None) == (1 if row_aligned else 64)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() is None
+    or current_platform.get_device_capability().major != 12,
+    reason="FlashInfer's packed sparse MLA kernels are SM12x only",
+)
+def test_flashinfer_sm120_one_row_pages_address_the_same_rows():
+    """Row-aligned pool blocks leave flat rows that 64-row pages cannot tile;
+    one-row pages read the same rows. Prefill-sized batches match bitwise;
+    decode-sized ones (runtime page-size kernels) to BF16 rounding."""
+    from vllm import _custom_ops as ops
+    from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+        FlashInferMLASparseSM120Impl,
+    )
+
+    if not has_flashinfer_sparse_mla_sm120():
+        pytest.skip("FlashInfer without the SM120 sparse MLA API")
+    torch.manual_seed(0)
+    device, heads, topk, num_kv = "cuda", 32, 2176, 64 * 256
+    rows = torch.zeros(num_kv, 656, device=device, dtype=torch.uint8)
+    ops.concat_and_cache_mla(
+        torch.randn(num_kv, 512, device=device, dtype=torch.bfloat16),
+        torch.randn(num_kv, 64, device=device, dtype=torch.bfloat16),
+        rows.view(-1, 1, 656),
+        torch.arange(num_kv, device=device),
+        kv_cache_dtype="fp8_ds_mla",
+        scale=torch.ones(1, device=device),
+    )
+    impl = FlashInferMLASparseSM120Impl.__new__(FlashInferMLASparseSM120Impl)
+    impl.num_heads, impl.kv_lora_rank = heads, 512
+    impl.qk_nope_head_dim, impl.qk_rope_head_dim = 192, 64
+    impl.scale, impl.kv_scale_format = 576**-0.5, "pow2_fp32"
+    impl._workspace_buffer = None
+    impl.sinks = torch.randn(heads, device=device, dtype=torch.float32)
+    for num_tokens in (1, 8, 64, 80, 512):
+        q = torch.randn(num_tokens, heads, 576, device=device, dtype=torch.bfloat16)
+        indices = torch.full((num_tokens, topk), -1, device=device, dtype=torch.int32)
+        for t in range(num_tokens):
+            n = int(torch.randint(1, topk + 1, ()))
+            indices[t, :n] = torch.randperm(num_kv, device=device)[:n].int()
+        ref = impl._run_mqa_kernel(q, rows.view(-1, 64, 656), indices).float()
+        out = impl._run_mqa_kernel(q, rows.view(-1, 1, 656), indices).float()
+        if num_tokens > 64 or num_tokens == 1:
+            assert torch.equal(out, ref), num_tokens
+        else:
+            assert (out - ref).norm() / ref.norm() < 1e-2, num_tokens
