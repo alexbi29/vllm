@@ -72,6 +72,28 @@ def test_fused_routing_matches_torch(num_tokens, renormalize, topk, ties):
     assert torch.equal(weights, ref_w)
 
 
+@pytest.mark.parametrize("topk", [10, 3])
+def test_fused_routing_nonfinite_rows(topk):
+    """Distinct in-range ids for NaN and -inf scores (CUDA graph capture can
+    route uninitialized rows); NaN experts rank below every finite one."""
+    set_random_seed(0)
+    scores = split_sigmoid_sum(_router_logits(6), 512)
+    scores[0] = float("nan")
+    scores[1] = float("-inf")
+    scores[2, ::2] = float("nan")
+    scores[3, :500] = float("nan")
+    bias = torch.randn(512, device="cuda") * 0.1
+    scale = torch.rand(512, device="cuda") + 2.5
+    weights, ids = ernie5_5_routing(None, scores, topk, True, bias=bias, scale=scale)
+    assert ((ids >= 0) & (ids < 512)).all()
+    assert all(len(set(row.tolist())) == topk for row in ids)
+    # Rows with enough finite experts route exactly as if NaN were -1e30.
+    clean = scores[2:].nan_to_num(nan=-1e30)
+    ref_w, ref_ids = _ernie5_5_routing_torch(clean, topk, True, bias, scale)
+    assert torch.equal(ids[2:], ref_ids)
+    assert torch.equal(weights[2:], ref_w)
+
+
 @pytest.mark.parametrize("fused", [True, False])
 def test_routing_masks_padding_rows(monkeypatch, fused):
     from vllm.models.ernie5_5.nvidia import moe

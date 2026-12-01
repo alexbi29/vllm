@@ -133,6 +133,13 @@ def _ernie5_5_routing_kernel(
     kofs = tl.arange(0, TOPK_PAD)
     scores = tl.load(scores_ptr + row * stride + offs)
     sel = scores + tl.load(bias_ptr + offs)
+    # The loop must pick TOPK distinct experts for any input: the reorder
+    # below assumes distinct ids, and a repeated id sums into one slot and
+    # indexes `scale_ptr` out of bounds. NaN never equals the max and -inf
+    # ties with already-picked experts, so clamp both to the lowest finite
+    # float: picked experts (-inf) then rank strictly below every unpicked
+    # one. Finite rows select exactly as before.
+    sel = tl.where(sel > -3.4028234663852886e38, sel, -3.4028234663852886e38)
     ids = tl.full((TOPK_PAD,), E, dtype=tl.int32)
     vals = tl.zeros((TOPK_PAD,), dtype=tl.float32)
     weights = tl.zeros((TOPK_PAD,), dtype=tl.float32)
