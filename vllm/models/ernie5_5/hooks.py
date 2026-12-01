@@ -78,12 +78,14 @@ def undo_ernie5_dspark_rewrite(spec_config: Any) -> None:
 def default_bundled_dspark_tokens(spec_config: Any) -> None:
     """Without a draft path, take the DSpark block size from the target."""
     target = spec_config.target_model_config
+    hf_config = getattr(target, "hf_config", None)
     if (
         spec_config.method == "dspark"
         and spec_config.model is None
         and spec_config.num_speculative_tokens is None
-        and target is not None
-        and getattr(target.hf_config, "bundles_dspark_draft", False)
+        # ERNIE targets only: this runs for every speculative config.
+        and getattr(hf_config, "model_type", None) == ERNIE5_MODEL_TYPE
+        and getattr(hf_config, "bundles_dspark_draft", False) is True
     ):
         spec_config.num_speculative_tokens = target.hf_config.dspark_block_size
 
