@@ -61,6 +61,27 @@ def test_attention_selection_by_capability(monkeypatch, major, kv_dtype, hca, ds
     assert backend.supports_sink()
 
 
+@pytest.mark.parametrize("major", [12, 10])
+@pytest.mark.parametrize("max_model_len", [131072, 1048576])
+def test_indexer_prefill_rows(monkeypatch, major, max_model_len):
+    """FlashInfer SM120 shares no prefill KV-gather workspace with the indexer:
+    two contexts instead of FlashMLA's 16-40, so one request always fits."""
+    from vllm.models.ernie5_5.nvidia import attention
+
+    monkeypatch.setattr(
+        attention.current_platform,
+        "get_device_capability",
+        lambda: SimpleNamespace(major=major, minor=0),
+    )
+    monkeypatch.setattr(
+        attention, "get_max_prefill_buffer_size", lambda cfg: 40 * max_model_len
+    )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(max_model_len=max_model_len))
+    rows = attention.indexer_prefill_rows(cfg)
+    assert rows == (2 if major == 12 else 40) * max_model_len
+    assert rows >= max_model_len
+
+
 def _dequant_fp8_ds_mla(rows: torch.Tensor) -> torch.Tensor:
     """[N, 656] uint8 rows: 512 FP8 NoPE, 4 FP32 scales, 64 BF16 RoPE."""
     n = rows.shape[0]
