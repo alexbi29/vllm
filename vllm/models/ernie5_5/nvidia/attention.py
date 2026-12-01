@@ -137,6 +137,7 @@ class VHAPostMix(nn.Module):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
+        self.bf16_reduce = envs.VLLM_ERNIE5_5_VHA_BF16_REDUCE
         num_local_heads = num_heads // self.tp_size
         self.U = nn.Parameter(torch.zeros(num_local_heads, rank), requires_grad=False)
         self.V = nn.Parameter(torch.zeros(num_local_heads, rank), requires_grad=False)
@@ -162,9 +163,17 @@ class VHAPostMix(nn.Module):
         if self.tp_size == 1:
             return torch.matmul(self.m, o)
         # TP: o + V @ all_reduce(U^T @ o) over this rank's heads, in fp32.
+        # The reduced tensor is rank x head_dim per token, ~6x a hidden-state
+        # all-reduce, and over PCIe it dominates TP2 prefill; the opt-in BF16
+        # reduce halves it. Each rank still accumulates in fp32; the BF16
+        # rounding (2^-9) is far below the FP8 quantization of `o` that follows.
         num_tokens = o.shape[0]
         u = self.U.t().expand(num_tokens, -1, -1)
-        z = tensor_model_parallel_all_reduce(torch.bmm(u, o, out_dtype=torch.float32))
+        z = torch.bmm(u, o, out_dtype=torch.float32)
+        if self.bf16_reduce:
+            z = tensor_model_parallel_all_reduce(z.to(torch.bfloat16)).float()
+        else:
+            z = tensor_model_parallel_all_reduce(z)
         v = self.V.float().expand(num_tokens, -1, -1)
         return torch.bmm(v, z).add_(o).to(o.dtype)
 
