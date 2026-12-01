@@ -202,6 +202,7 @@ if TYPE_CHECKING:
     VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME: bool = False
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_ERNIE5_5_EMBED_TOKENS_HOST: bool = False
+    VLLM_ERNIE5_5_VHA_BF16_REDUCE: bool = False
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -810,6 +811,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # draft) in pinned host memory, read in place by the GPU (UVA).
     "VLLM_ERNIE5_5_EMBED_TOKENS_HOST": lambda: (
         os.environ.get("VLLM_ERNIE5_5_EMBED_TOKENS_HOST", "0") == "1"
+    ),
+    # ERNIE 5.5: all-reduce the TP head-mixing (VHA) term in BF16 instead of
+    # FP32, halving the largest per-layer TP2 collective.
+    "VLLM_ERNIE5_5_VHA_BF16_REDUCE": lambda: (
+        os.environ.get("VLLM_ERNIE5_5_VHA_BF16_REDUCE", "0") == "1"
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
