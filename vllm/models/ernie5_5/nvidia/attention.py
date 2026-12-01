@@ -658,6 +658,10 @@ class Ernie5_5IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # Must match the indexer op's workspace reservation.
+        self.max_prefill_buffer_size = (
+            indexer_prefill_rows(self.vllm_config) // self.compress_ratio
+        )
         self.window = self.vllm_config.model_config.hf_config.sliding_window
         self.windowed_seq_lens_buffer = torch.zeros_like(self.decode_seq_lens_buffer)
         # Built after weight loading, which settles each indexer's fused top-k.
@@ -896,7 +900,7 @@ class Ernie5_5Indexer(nn.Module):
             config.index_topk,
             self.head_dim,
             vllm_config.model_config.max_model_len,
-            get_max_prefill_buffer_size(vllm_config),
+            indexer_prefill_rows(vllm_config),
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fp4_kv,
             use_fp4_cache=self.use_fp4_kv,
@@ -1025,6 +1029,24 @@ def select_dsa_backend() -> type[AttentionBackend]:
     if capability is not None and capability.major == 12:
         return FlashInferMLASparseSM120Backend
     return Ernie5_5FlashMLASparseBackend
+
+
+def indexer_prefill_rows(vllm_config: VllmConfig) -> int:
+    """Rows of the indexer's prefill K-gather workspace, the bound the chunk
+    planner packs prefill requests under and the indexer op reserves.
+
+    `get_max_prefill_buffer_size` sizes it to fit inside FlashMLA sparse's
+    prefill KV-gather workspace (8 indexer rows per 576-wide bf16 entry, times
+    `sparse_mla_prefill_workspace_factor` x `max_model_len`), which the two
+    share. FlashInfer's SM120 sparse MLA reads the paged cache in place and has
+    no such workspace, so that size (16-40x the context) would be reserved for
+    the indexer alone. There, two full contexts suffice: no request is ever split,
+    and a step's prefills are only scored in more chunks when their contexts
+    together exceed it.
+    """
+    if select_dsa_backend() is FlashInferMLASparseSM120Backend:
+        return 2 * vllm_config.model_config.max_model_len
+    return get_max_prefill_buffer_size(vllm_config)
 
 
 def _check_sink_backend(
