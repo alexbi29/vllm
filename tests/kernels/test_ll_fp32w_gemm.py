@@ -478,6 +478,13 @@ def test_gate_linear_uses_ll_fp32w_when_cpp_tier_disabled(
     assert torch.all(out == 2.0)
 
 
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability((9, 0))
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="The C++ fp32 router kernel is built for SM90 and SM100 only",
+)
 @pytest.mark.parametrize("M", [8, 16, 32])
 def test_gate_linear_uses_cpp_fp32_router_for_supported_cpp_shape(monkeypatch, M):
     gate = _make_gate_linear_fp32w(
