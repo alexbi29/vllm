@@ -204,6 +204,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
     def get_name() -> str:
         return "FLASHINFER_MLA_SPARSE_SM120"
 
+    @staticmethod
+    def get_builder_cls() -> type["FlashInferMLASparseSM120MetadataBuilder"]:
+        return FlashInferMLASparseSM120MetadataBuilder
+
     @classmethod
     def supports_hisparse(cls) -> bool:
         return False
@@ -305,6 +309,22 @@ class FlashInferMLASparseMetadataBuilder(
             supports_spec_as_decode=True,
             supports_dcp_with_varlen=True,
         )
+
+
+class FlashInferMLASparseSM120MetadataBuilder(FlashInferMLASparseMetadataBuilder):
+    """Metadata builder for FlashInfer's packed SM120 sparse MLA kernels."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # Decode runs every token as its own query over its own top-k, mapped to
+        # its request through the device request boundaries (req_id_per_token),
+        # so a graph replays any per-request split; prefill metadata is not
+        # graph-safe.
+        return max_decode_query_len(vllm_config)
 
 
 class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
