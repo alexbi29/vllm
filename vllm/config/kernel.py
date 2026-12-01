@@ -360,6 +360,25 @@ class KernelConfig:
     qwen4_exp_sm120_hc_up_mix: bool = False
     """Fuse measured BF16 HC up projections and stream mixing on SM120."""
 
+    ernie5_5_embed_tokens_host: bool = False
+    """Keep ERNIE 5.5's input embedding table, which its bundled DSpark draft
+    shares, in pinned host memory; the GPU reads it in place through UVA."""
+
+    ernie5_5_vha_bf16_reduce: bool = False
+    """All-reduce ERNIE 5.5's tensor-parallel head-mixing (VHA) term in BF16
+    instead of FP32; each rank still accumulates in FP32."""
+
+    ernie5_5_hca_block_size: int = 0
+    """Tokens per KV cache block of ERNIE 5.5's heavily compressed (HCA)
+    attention layers on SM12x, a multiple of 256. 0 keeps the scheduler block
+    size; 1024 packs the 128x-compressed entries into far fewer pool blocks."""
+
+    ernie5_5_dsa_row_aligned: bool = False
+    """Align KV cache pool blocks to one row of ERNIE 5.5's DSA sparse MLA
+    cache on SM12x instead of its 64-row kernel page, which removes the pool
+    block padding; decode batches of 2-64 tokens then run FlashInfer's
+    runtime page-size kernels (BF16-rounding-level differences)."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -636,6 +655,12 @@ class KernelConfig:
                         "offload without UVA. Enable UVA or disable CPU weight "
                         "offload or scale compression."
                     )
+
+        if self.ernie5_5_hca_block_size < 0 or self.ernie5_5_hca_block_size % 256:
+            raise ValueError(
+                "ernie5_5_hca_block_size must be 0 or a positive multiple of 256, "
+                f"got {self.ernie5_5_hca_block_size}"
+            )
 
         if self.qwen4_exp_sm120_moe_tactics and not self.nvfp4_scale_compression:
             raise ValueError(
