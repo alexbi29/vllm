@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_ERNIE5_5_EMBED_TOKENS_HOST: bool = False
     VLLM_ERNIE5_5_VHA_BF16_REDUCE: bool = False
+    VLLM_ERNIE5_5_HCA_BLOCK_SIZE: int = 0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -801,6 +802,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FP32, halving the largest per-layer TP2 collective.
     "VLLM_ERNIE5_5_VHA_BF16_REDUCE": lambda: (
         os.environ.get("VLLM_ERNIE5_5_VHA_BF16_REDUCE", "0") == "1"
+    ),
+    # ERNIE 5.5 on SM12x: tokens per KV block of the heavily compressed (HCA)
+    # layers, a multiple of 256. 0 keeps the scheduler block size.
+    "VLLM_ERNIE5_5_HCA_BLOCK_SIZE": lambda: int(
+        os.environ.get("VLLM_ERNIE5_5_HCA_BLOCK_SIZE", "0")
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
