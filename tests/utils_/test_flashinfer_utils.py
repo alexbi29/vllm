@@ -58,3 +58,24 @@ def test_has_flashinfer_requires_ninja(
     _make_exe(tmp_path / "cuda" / "bin" / "nvcc")
     monkeypatch.setenv("PATH", str(tmp_path / "cuda" / "bin"))
     assert not fi.has_flashinfer()
+
+
+def test_sparse_mla_sm120_store_path_is_cached(monkeypatch, tmp_path):
+    pytest.importorskip("flashinfer.mla._sparse_mla_sm120._calibration")
+    from flashinfer.mla._sparse_mla_sm120 import _calibration
+
+    monkeypatch.setattr(
+        _calibration, "default_cache_path", _calibration.default_cache_path
+    )
+    fi.cache_flashinfer_sparse_mla_sm120_store_path.cache_clear()
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_DIR", str(tmp_path / "a"))
+    expected = _calibration.default_cache_path().expanduser().resolve()
+    assert fi.cache_flashinfer_sparse_mla_sm120_store_path()
+    path = _calibration.default_cache_path()
+    assert path == expected
+    # What _activate_store does with it: no filesystem walk, same path.
+    assert path.expanduser().resolve() is path
+    # A new FLASHINFER_AUTOTUNE_DIR still takes effect.
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_DIR", str(tmp_path / "b"))
+    assert _calibration.default_cache_path().parent == (tmp_path / "b").resolve()
+    fi.cache_flashinfer_sparse_mla_sm120_store_path.cache_clear()
