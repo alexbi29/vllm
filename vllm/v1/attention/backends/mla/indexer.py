@@ -954,9 +954,14 @@ def _supports_varlen_paged_mqa_logits() -> bool:
 
 
 def _supports_flattened_device_query_lens() -> bool:
+    # One single-token row per query (device-built metadata) on DeepGEMM's
+    # generic paged MQA logits kernel; SM100 takes the varlen form instead.
     return (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+        )
         and has_deep_gemm()
     )
 
