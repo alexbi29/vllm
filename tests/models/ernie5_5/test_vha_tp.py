@@ -28,7 +28,9 @@ def _inputs(num_tokens: int) -> tuple[torch.Tensor, ...]:
     return u, v, o
 
 
-def _vha_tp_worker(rank: int, world_size: int, port: int, num_tokens: int, out):
+def _vha_tp_worker(
+    rank: int, world_size: int, port: int, num_tokens: int, bf16_reduce: bool, out
+):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import (
         init_distributed_environment,
@@ -44,6 +46,7 @@ def _vha_tp_worker(rank: int, world_size: int, port: int, num_tokens: int, out):
         initialize_model_parallel(tensor_model_parallel_size=world_size)
         with torch.device("cuda"):
             vha = VHAPostMix(NUM_HEADS).bfloat16()
+        vha.bf16_reduce = bf16_reduce
         u, v, o = (t.cuda() for t in _inputs(num_tokens))
         vha.U.weight_loader(vha.U, u)
         vha.V.weight_loader(vha.V, v)
@@ -55,8 +58,10 @@ def _vha_tp_worker(rank: int, world_size: int, port: int, num_tokens: int, out):
 
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("num_tokens", [1, 37])
-def test_vha_tp_matches_folded_mix(world_size, num_tokens):
-    """Low-rank TP mixing with an all-reduce matches the TP=1 `m @ o`."""
+@pytest.mark.parametrize("bf16_reduce", [False, True])
+def test_vha_tp_matches_folded_mix(world_size, num_tokens, bf16_reduce):
+    """Low-rank TP mixing with an all-reduce matches the TP=1 `m @ o`, also
+    with the opt-in BF16 reduce (VLLM_ERNIE5_5_VHA_BF16_REDUCE)."""
     from vllm.utils.network_utils import get_open_port
 
     if torch.accelerator.device_count() < world_size:
@@ -65,7 +70,7 @@ def test_vha_tp_matches_folded_mix(world_size, num_tokens):
         out = manager.dict()
         mp.spawn(
             _vha_tp_worker,
-            args=(world_size, get_open_port(), num_tokens, out),
+            args=(world_size, get_open_port(), num_tokens, bf16_reduce, out),
             nprocs=world_size,
         )
         tp_out = torch.cat([out[r] for r in range(world_size)], dim=1).float()
@@ -75,10 +80,12 @@ def test_vha_tp_matches_folded_mix(world_size, num_tokens):
     exact = (eye + v.float() @ u.float().t()) @ o.float()
     m = torch.addmm(eye.bfloat16(), v, u.t())
     tp1 = torch.matmul(m.cuda(), o.cuda()).float().cpu()
-    # TP>1 mixes in fp32, so it is no less accurate than the bf16 m @ o.
+    # TP>1 mixes in fp32, so it is no less accurate than the bf16 m @ o. A BF16
+    # reduce also rounds the low-rank term (measured 1.25x the TP=1 mean and 1.42x
+    # its max error at world size 2), the model's own TP=1 bf16 precision.
     tp_err, tp1_err = (tp_out - exact).abs(), (tp1 - exact).abs()
-    assert tp_err.mean() <= tp1_err.mean()
-    assert tp_err.max() <= tp1_err.max()
+    assert tp_err.mean() <= (1.5 if bf16_reduce else 1.0) * tp1_err.mean()
+    assert tp_err.max() <= (1.5 if bf16_reduce else 1.0) * tp1_err.max()
     torch.testing.assert_close(tp_out, tp1, atol=0.25, rtol=2e-2)
 
 
