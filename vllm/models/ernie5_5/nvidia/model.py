@@ -11,6 +11,7 @@ from itertools import islice
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
@@ -67,6 +68,7 @@ from .flashindexer import (
     assert_flashindexer_params_loaded,
     attach_flashindexer_gate,
 )
+from .host_embedding import move_embedding_to_host
 from .kv_cache_grouping import Ernie5_5KVCacheGrouping
 from .moe import Ernie5_5MLP, Ernie5_5MoE
 from .quant_config import (
@@ -861,6 +863,10 @@ class Ernie5_5ForCausalLM(
         fold_vha(self)
         self.model.finalize_mhc_broadcast_weights()
         setup_fused_topk(self)
+        if envs.VLLM_ERNIE5_5_EMBED_TOKENS_HOST and isinstance(
+            self.model.embed_tokens, VocabParallelEmbedding
+        ):
+            move_embedding_to_host(self.model.embed_tokens)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
