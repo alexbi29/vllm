@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.models.ernie5_5.nvidia.host_embedding import move_embedding_to_host
+from vllm.model_executor.layers.host_embedding import move_embedding_to_host
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
