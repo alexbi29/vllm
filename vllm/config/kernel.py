@@ -340,6 +340,12 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    embed_tokens_host: bool = False
+    """Keep the input embedding table in pinned host memory, read in place by the
+    GPU through UVA, for models that support it (DeepSeek-V4). A draft that
+    aliases the target's embedding shares it. Lossless; frees the table's
+    device memory for the KV cache."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
