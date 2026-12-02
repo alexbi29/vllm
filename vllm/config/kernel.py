@@ -453,6 +453,12 @@ class KernelConfig:
     qwen4_exp_sm120_hc_up_mix: bool = False
     """Fuse measured BF16 HC up projections and stream mixing on SM120."""
 
+    embed_tokens_host: bool = False
+    """Keep the input embedding table in pinned host memory, read in place by the
+    GPU through UVA, for models that support it (DeepSeek-V4, ERNIE 5.5). A
+    draft that aliases the target's embedding shares it. Lossless; frees the
+    table's device memory for the KV cache."""
+
     ernie5_5_embed_tokens_host: bool = False
     """Keep ERNIE 5.5's input embedding table, which its bundled DSpark draft
     shares, in pinned host memory; the GPU reads it in place through UVA."""
