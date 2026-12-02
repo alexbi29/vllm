@@ -270,6 +270,7 @@ def test_ernie_kernel_config_is_part_of_the_compile_hash():
 
     base = KernelConfig().compile_factors()
     for field, value in (
+        ("embed_tokens_host", True),
         ("ernie5_5_embed_tokens_host", True),
         ("ernie5_5_vha_bf16_reduce", True),
         ("ernie5_5_hca_block_size", 1024),
