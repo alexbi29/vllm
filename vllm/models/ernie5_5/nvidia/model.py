@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
 )
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+from vllm.model_executor.layers.host_embedding import move_embedding_to_host
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -67,7 +68,6 @@ from .flashindexer import (
     assert_flashindexer_params_loaded,
     attach_flashindexer_gate,
 )
-from .host_embedding import move_embedding_to_host
 from .kv_cache_grouping import Ernie5_5KVCacheGrouping
 from .moe import Ernie5_5MLP, Ernie5_5MoE
 from .quant_config import (
@@ -797,7 +797,10 @@ class Ernie5_5ForCausalLM(
         super().__init__()
         config = vllm_config.model_config.hf_config
         self.config = config
-        self.embed_tokens_host = vllm_config.kernel_config.ernie5_5_embed_tokens_host
+        kernel_config = vllm_config.kernel_config
+        self.embed_tokens_host = (
+            kernel_config.embed_tokens_host or kernel_config.ernie5_5_embed_tokens_host
+        )
         self.model = Ernie5_5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
