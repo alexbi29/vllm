@@ -626,9 +626,8 @@ def test_gemma4_mtp_reads_target_compact_norm(monkeypatch):
     proposer.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={target_name: target}
     )
-    v2_runner.Gemma4Speculator._setup_gemma4_kv_sharing(
-        proposer, proposer.model, {target_name}
-    )
+    draft.kv_sharing_target_layer_name = target_name
+    v2_runner.Gemma4Speculator._share_target_kv_scales(proposer, proposer.model)
     torch.testing.assert_close(draft._k_scale, target._k_scale)
     torch.testing.assert_close(draft._v_scale, target._v_scale)
     assert draft._k_scale is not target._k_scale
