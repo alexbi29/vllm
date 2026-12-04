@@ -427,6 +427,7 @@ def test_compact_forward_uses_one_shared_projection_result(compact, omit_v):
         k_norm=lambda k: k * 2,
         v_norm=lambda v: v,
         is_kv_shared_layer=False,
+        fast_prefill_reader_layer_name=None,
         rotary_emb=lambda positions, q, k: (q, k),
         attn=attention,
         o_proj=lambda x: (x, None),
