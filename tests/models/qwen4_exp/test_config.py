@@ -96,6 +96,7 @@ def test_moe_sp_rejects_pipeline_parallel() -> None:
         parallel_config=ParallelConfig(
             tensor_parallel_size=2,
             pipeline_parallel_size=2,
+            distributed_executor_backend="mp",
             data_parallel_size=2,
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
