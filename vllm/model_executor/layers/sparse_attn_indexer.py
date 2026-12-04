@@ -25,6 +25,7 @@ from vllm.distributed import (
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
@@ -92,6 +93,8 @@ if TYPE_CHECKING:
     )
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
+
+logger = init_logger(__name__)
 
 
 @triton.jit
