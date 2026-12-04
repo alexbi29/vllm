@@ -426,6 +426,9 @@ def _prefill_logits(
         TILE_R, STAGES, num_warps = 32, 2, 8
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
+    if current_platform.is_device_capability_family(120):
+        # The GB300 tile exceeds SM120's shared memory on BF16 QSA prefill.
+        TILE_R, STAGES = 16, 1
     BLOCK_N = 64
     K_TILES = 16
     grid = (
