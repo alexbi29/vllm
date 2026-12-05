@@ -314,7 +314,7 @@ class Ernie5_5MoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
+        self.physical_expert_end = (  # unref: ignore[unused-attribute]
             self.physical_expert_start + self.n_local_physical_experts
         )
 
