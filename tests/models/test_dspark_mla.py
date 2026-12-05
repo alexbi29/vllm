@@ -14,9 +14,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.deepseek_v4.common.spec_decode import duplicate_context_wkv_weights
-from vllm.models.deepseek_v4.nvidia import dspark as dsv4_dspark
 from vllm.models.deepseek_v4.nvidia import model as dsv4_model
-from vllm.models.deepseek_v41.nvidia import dspark as dsv41_dspark
 from vllm.models.kimi_k3.nvidia import dspark_mla
 from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM, K3DSparkModel
 from vllm.platforms import current_platform
@@ -115,6 +113,7 @@ def test_deepseek_dspark_does_not_reserve_unused_mtp_residual(
         SimpleNamespace(model=target)
     )
     if last_rank and reserves:
+        assert residual is not None
         assert residual.shape == (32, 64)
         assert residual.dtype == torch.bfloat16
     else:
