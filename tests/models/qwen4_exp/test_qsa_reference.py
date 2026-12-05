@@ -1967,31 +1967,48 @@ def test_qsa_block_expansion_correctness() -> None:
         "use_prefill_config",
         "num_requests",
         "kv",
+        "sm120_prefill_tuned",
     ),
     [
         # Production page sizes from hybrid-cache block alignment: 784/800
         # at TP4 and 1568/1600 at TP1/TP2 (no-MTP / MTP num_spec=3). Head
         # splits are per-rank TP1/TP2/TP4; the largest batch runs both
         # use_prefill_config variants.
-        pytest.param(1, 24, 2, 1600, True, 2, "bf16", id="tp1_r1"),
-        pytest.param(16, 12, 1, 1600, True, 3, "bf16", id="tp2_r16"),
-        pytest.param(32, 6, 1, 800, True, 5, "bf16", id="tp4_r32"),
-        pytest.param(128, 24, 2, 1568, True, 7, "bf16", id="tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, "bf16", id="tp4_r257"),
-        pytest.param(513, 6, 1, 784, True, 17, "bf16", id="tp4_r513"),
-        pytest.param(700, 6, 1, 800, True, 23, "bf16", id="tp4_r700"),
-        pytest.param(1024, 24, 2, 1600, True, 33, "bf16", id="tp1_r1024"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "bf16", id="tp1_r2048_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "bf16", id="tp1_r2048_uniform"),
+        pytest.param(1, 24, 2, 1600, True, 2, "bf16", False, id="tp1_r1"),
+        pytest.param(16, 12, 1, 1600, True, 3, "bf16", False, id="tp2_r16"),
+        pytest.param(32, 6, 1, 800, True, 5, "bf16", False, id="tp4_r32"),
+        pytest.param(128, 24, 2, 1568, True, 7, "bf16", False, id="tp1_r128"),
+        pytest.param(257, 6, 1, 800, True, 13, "bf16", False, id="tp4_r257"),
+        pytest.param(513, 6, 1, 784, True, 17, "bf16", False, id="tp4_r513"),
+        pytest.param(700, 6, 1, 800, True, 23, "bf16", False, id="tp4_r700"),
+        pytest.param(1024, 24, 2, 1600, True, 33, "bf16", False, id="tp1_r1024"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "bf16", False, id="tp1_r2048_prefill"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "bf16", False, id="tp1_r2048_uniform"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "bf16", True, id="sm120_one_split_stock_page"
+        ),
+        pytest.param(
+            2048, 24, 2, 1728, True, 63, "bf16", True, id="sm120_one_split_replay_page"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
-        pytest.param(1, 24, 2, 1600, True, 2, "fp8", id="tp1_r1_fp8"),
-        pytest.param(128, 24, 2, 1568, True, 7, "fp8", id="tp1_r128_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="tp1_r2048_prefill_fp8"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "fp8", id="tp1_r2048_uniform_fp8"),
+        pytest.param(1, 24, 2, 1600, True, 2, "fp8", False, id="tp1_r1_fp8"),
+        pytest.param(128, 24, 2, 1568, True, 7, "fp8", False, id="tp1_r128_fp8"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "fp8", False, id="tp1_r2048_prefill_fp8"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "fp8", False, id="tp1_r2048_uniform_fp8"
+        ),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
-        pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="tp4_r32_fp8_hard"),
-        pytest.param(128, 24, 2, 1568, True, 7, "fp8_hard", id="tp1_r128_fp8_hard"),
+        pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", False, id="tp4_r32_fp8_hard"),
+        pytest.param(
+            128, 24, 2, 1568, True, 7, "fp8_hard", False, id="tp1_r128_fp8_hard"
+        ),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -2002,6 +2019,7 @@ def test_qsa_sparse_paged_attention_correctness(
     use_prefill_config: bool,
     num_requests: int,
     kv: str,
+    sm120_prefill_tuned: bool,
 ) -> None:
     """QSA sparse paged attention matches the dense reference.
 
@@ -2100,24 +2118,36 @@ def test_qsa_sparse_paged_attention_correctness(
     else:
         k_scale, v_scale = 1.0, 1.0
 
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+
     actual = torch.full(q.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
-    # Poisoned out buffer: the assert below fails if any actual row is left
-    # unwritten, which is what lets the caller skip zero-filling it.
-    qsa_ops.qsa_sparse_paged_attention(
-        q,
-        k_cache,
-        v_cache,
-        block_indices,
-        block_table,
-        token_to_req,
-        use_prefill_config=use_prefill_config,
-        out=actual,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        output_gate=output_gate,
-        positions=query_positions,
-        compress_ratio=indexer_compress_ratio,
-    )
+    with set_current_vllm_config(
+        VllmConfig(
+            kernel_config=KernelConfig(qwen4_exp_sm120_qsa_prefill=sm120_prefill_tuned)
+        )
+    ):
+        if sm120_prefill_tuned and current_platform.get_device_capability() == (12, 0):
+            assert (
+                qsa_ops._select_config(num_rows, num_kv_heads, True, selection_width)[3]
+                == 1
+            )
+        # Poisoned out buffer: the assert below fails if any actual row is left
+        # unwritten, which is what lets the caller skip zero-filling it.
+        qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            block_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config=use_prefill_config,
+            out=actual,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            output_gate=output_gate,
+            positions=query_positions,
+            compress_ratio=indexer_compress_ratio,
+        )
     expected = _qsa_sparse_paged_attention_reference(
         q,
         k_cache,
