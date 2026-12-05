@@ -43,7 +43,7 @@ logger = init_logger(__name__)
 KB = 256
 GROUP = 32
 # 2^23 + 8: (u | 0x4B000000) reinterpreted as fp32 is 2^23 + u exactly.
-_MAGIC_BIAS = 8388616.0
+_MAGIC_BIAS = 8388616.0  # unref: ignore[unused-variable]
 
 _STATE: dict = {"installed": Counter(), "skipped": Counter(), "bytes_saved": 0}
 

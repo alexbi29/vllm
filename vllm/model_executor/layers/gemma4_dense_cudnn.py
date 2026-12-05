@@ -31,7 +31,7 @@ _PLAN_RECEIPTS: dict[str, dict] = {}
 _AUDITED_GRAPHS: dict[str, object] = {}
 
 
-def gemma4_dense_cudnn_state() -> dict:
+def gemma4_dense_cudnn_state() -> dict:  # unref: ignore[unused-function]
     return {
         "scope": (
             "Python calls during prewarm/eager/capture only; "
