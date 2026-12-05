@@ -9,14 +9,19 @@ with the target model via cross-model KV sharing.
 
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import in_single_pp_stage
+from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.attention.backends.gemma4_compact import share_compact_kv_with_draft
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
+
+logger = init_logger(__name__)
 
 
 def _copy_target_kv_scales(attn: nn.Module, target_attn: nn.Module) -> None:
@@ -41,6 +46,44 @@ def _copy_target_kv_scales(attn: nn.Module, target_attn: nn.Module) -> None:
 
 
 class Gemma4Speculator(TargetDependentARSpeculator):
+    # Fixed at load time: it selects the captured graph structure, so later
+    # checks must agree with capture, and propose() avoids env lookups.
+    _q_only_drafting: bool | None = None
+
+    def load_model(self, target_model: nn.Module) -> None:
+        super().load_model(target_model)
+        self._q_only_drafting = self._q_only_drafting_supported()
+        if envs.VLLM_GEMMA4_Q_ONLY_DRAFTING:
+            if self._q_only_drafting:
+                logger.info(
+                    "Gemma4 Q-only drafting enabled; skip full-row draft prefill"
+                )
+            else:
+                logger.warning(
+                    "Gemma4 Q-only drafting requires TP/PP/DP/PCP=1 and "
+                    "text-only draft inputs; retaining full-row draft prefill"
+                )
+
+    @property
+    def use_q_only_drafting(self) -> bool:
+        if self._q_only_drafting is None:
+            return self._q_only_drafting_supported()
+        return self._q_only_drafting
+
+    def _q_only_drafting_supported(self) -> bool:
+        # A PCP manager is attached after loading, but only when PCP > 1,
+        # which the parallel-size check below already excludes.
+        parallel = self.vllm_config.parallel_config
+        return bool(
+            envs.VLLM_GEMMA4_Q_ONLY_DRAFTING
+            and self.pcp_manager is None
+            and not self.supports_mm_inputs
+            and parallel.tensor_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+        )
+
     @property
     def advance_draft_positions(self) -> bool:
         # Gemma4 MTP is Q-only and reads K/V from the target's existing cache.
@@ -61,6 +104,29 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             )
         self._share_target_kv_scales(draft_model)
         self._share_embeddings(draft_model, target_model)
+        quantization = self.speculative_config.draft_lm_head_quantization
+        if quantization is not None:
+            if getattr(draft_model, "masked_embedding", None) is not None:
+                raise ValueError(
+                    "draft_lm_head_quantization does not support Gemma4 MTP "
+                    "drafters with centroid-masked embeddings"
+                )
+            from vllm.model_executor.layers.quantization.online.lm_head import (
+                quantized_lm_head_copy,
+            )
+
+            # The assistant drafts with its own draft-dim head (tied to its
+            # embedding), not the target's; quantize a copy of that head and
+            # keep the BF16 weight for the embedding lookup.
+            draft_model.lm_head = quantized_lm_head_copy(
+                draft_model.lm_head, quantization
+            )
+        elif envs.VLLM_GEMMA4_EXACT_INT4:
+            from vllm.model_executor.layers.gemma4_exact_int4 import (
+                install_gemma4_exact_int4_draft,
+            )
+
+            install_gemma4_exact_int4_draft(draft_model, self.vllm_config)
         return draft_model
 
     def _create_draft_vllm_config(self) -> VllmConfig:
@@ -94,10 +160,15 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         draft model has no quantization config, so its K/V scales otherwise
         remain at the default 1.0 while it reads the target's calibrated FP8
         cache."""
+        target_config = self.vllm_config.model_config.hf_config
         layers = self.vllm_config.compilation_config.static_forward_context
         for layer in model.model.layers:
             attn = layer.self_attn.attn
-            _copy_target_kv_scales(attn, layers[attn.kv_sharing_target_layer_name])
+            target_name = attn.kv_sharing_target_layer_name
+            target = layers[target_name]
+            _copy_target_kv_scales(attn, target)
+            if getattr(target_config, "gemma4_compact_kv", False):
+                share_compact_kv_with_draft(attn, target, target_name)
 
     def _share_embeddings(
         self,
