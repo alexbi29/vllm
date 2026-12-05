@@ -53,6 +53,11 @@ _SM120_MOE_TACTICS: dict[
 }
 # Tensor-parallel sizes whose per-rank shapes have a measured table.
 _SM120_MOE_TACTICS_TP_SIZES = (1, 2)
+# FlashInfer releases these tables are qualified on. A tactic id is an index into
+# FlashInfer's SM120 candidate tile list, so a release is added only after that
+# list is checked unchanged and every pair is re-timed against default dispatch
+# with identical output (0.7.6.post1: both tables, all rows).
+_SM120_MOE_TACTICS_FLASHINFER = ("0.7.2", "0.7.2.post1", "0.7.4", "0.7.6.post1")
 
 
 @cache
@@ -71,9 +76,10 @@ def _validated_sm120_moe_tactics(
             f"experts at TP1 or TP2, not per-rank shapes {shapes}"
         )
     # Qualify the native tactic inventory below after the dependency check.
-    if flashinfer.__version__ not in ("0.7.2", "0.7.2.post1", "0.7.4"):
+    if flashinfer.__version__ not in _SM120_MOE_TACTICS_FLASHINFER:
         raise RuntimeError(
-            "Qwen4Exp SM120 MoE tactics require FlashInfer 0.7.2, 0.7.2.post1 or 0.7.4"
+            "Qwen4Exp SM120 MoE tactics are qualified on FlashInfer "
+            f"{', '.join(_SM120_MOE_TACTICS_FLASHINFER)}, not {flashinfer.__version__}"
         )
     device = torch.device("cuda", device_index)
     with torch.accelerator.device_index(device_index):
