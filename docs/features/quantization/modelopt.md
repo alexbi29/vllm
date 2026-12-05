@@ -261,14 +261,14 @@ The following kernel options also default off:
 - `qwen4_exp_sm120_moe_tactics` selects offline FlashInfer CUTLASS MoE
   tactics for the measured E512/top10/H2560 shapes: I640 per rank at TP1 and
   I320 per rank at TP2 (other tensor-parallel sizes are rejected). It requires
-  resident scale compression and FlashInfer 0.7.2, 0.7.2.post1 or 0.7.4;
-  startup checks the native tactic table. These plans use deterministic FP32
-  expert reduction instead of atomic BF16 finalization. Other row counts use
-  default tactics with the same deterministic finalization. Older plans used
-  atomic finalization and can change logits and response length between
-  identical requests. At TP2 the selected pairs reduce full-wrapper MoE time
-  by 7-43% versus default dispatch on SM120 at 450 W and match its output
-  exactly on the screened inputs.
+  resident scale compression and FlashInfer 0.7.2, 0.7.2.post1, 0.7.4 or
+  0.7.6.post1; startup checks the native tactic table. These plans use
+  deterministic FP32 expert reduction instead of atomic BF16 finalization.
+  Other row counts use default tactics with the same deterministic
+  finalization. Older plans used atomic finalization and can change logits
+  and response length between identical requests. At TP2 the selected pairs
+  reduce full-wrapper MoE time by 7-43% versus default dispatch on SM120 at
+  450 W and match its output exactly on the screened inputs.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
   prefills with two local KV heads and at least 2048 rows (TP1 for
   Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no
