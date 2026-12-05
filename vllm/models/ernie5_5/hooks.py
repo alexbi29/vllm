@@ -16,8 +16,11 @@ ERNIE5_MTP_MODEL_TYPE = "ernie5_5_moe_mtp"
 ERNIE5_ARCH = "Ernie5_5_MoeForCausalLM"
 ERNIE5_MTP_ARCH = "Ernie5_5MoeMTPModel"
 ERNIE5_DSPARK_ARCH = "Ernie5_5_MoeDSparkDraftModel"
-ERNIE5_TOKENIZER_MODE = "ernie5_5"
-ERNIE5_BREAKABLE_CUDAGRAPH_ARCHITECTURES = (ERNIE5_MTP_ARCH, ERNIE5_ARCH)
+ERNIE5_TOKENIZER_MODE = "ernie5_5"  # unref: ignore[unused-variable]
+ERNIE5_BREAKABLE_CUDAGRAPH_ARCHITECTURES = (  # unref: ignore[unused-variable]
+    ERNIE5_MTP_ARCH,
+    ERNIE5_ARCH,
+)
 
 # Set once this process loads the ERNIE 5.5 renderer. Request-level hooks such
 # as build_chat_params see no model config, so they read this instead.
@@ -29,7 +32,7 @@ def mark_serving_ernie5() -> None:
     _serving_ernie5 = True
 
 
-def is_serving_ernie5() -> bool:
+def is_serving_ernie5() -> bool:  # unref: ignore[unused-function]
     return _serving_ernie5
 
 
