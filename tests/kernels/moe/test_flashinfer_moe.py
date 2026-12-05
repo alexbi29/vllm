@@ -67,15 +67,12 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
     The TP2 case uses one rank's shard (I=320) of the same experts."""
     from types import SimpleNamespace
 
-    if pytest.importorskip("flashinfer").__version__ not in (
-        "0.7.2",
-        "0.7.2.post1",
-        "0.7.4",
-    ):
-        pytest.skip("The opt-in tactic plans require FlashInfer 0.7.2 or 0.7.4")
-
     from vllm.compilation import backends
     from vllm.model_executor.layers.quantization.utils import nvfp4_resident
+
+    qualified = nvfp4_resident._SM120_MOE_TACTICS_FLASHINFER
+    if pytest.importorskip("flashinfer").__version__ not in qualified:
+        pytest.skip(f"The opt-in tactic plans are qualified on FlashInfer {qualified}")
 
     set_random_seed(20261021)
     config = VllmConfig()
