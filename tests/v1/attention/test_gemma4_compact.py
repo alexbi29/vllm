@@ -427,6 +427,7 @@ def test_compact_forward_uses_one_shared_projection_result(compact, omit_v):
         k_norm=lambda k: k * 2,
         v_norm=lambda v: v,
         is_kv_shared_layer=False,
+        fast_prefill_reader_layer_name=None,
         rotary_emb=lambda positions, q, k: (q, k),
         attn=attention,
         o_proj=lambda x: (x, None),
@@ -626,9 +627,8 @@ def test_gemma4_mtp_reads_target_compact_norm(monkeypatch):
     proposer.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={target_name: target}
     )
-    v2_runner.Gemma4Speculator._setup_gemma4_kv_sharing(
-        proposer, proposer.model, {target_name}
-    )
+    draft.kv_sharing_target_layer_name = target_name
+    v2_runner.Gemma4Speculator._share_target_kv_scales(proposer, proposer.model)
     torch.testing.assert_close(draft._k_scale, target._k_scale)
     torch.testing.assert_close(draft._v_scale, target._v_scale)
     assert draft._k_scale is not target._k_scale
