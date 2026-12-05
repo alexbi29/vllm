@@ -105,6 +105,7 @@ TokenizerMode = Literal[
     "deepseek_v32",
     "deepseek_v4",
     "ergo",
+    "ernie5_5",
     "inkling",
     "kimi_k3",
     "cohere",
@@ -839,6 +840,8 @@ class ModelConfig:
                 self.tokenizer_mode = "deepseek_v41"
             elif arch == "ErgoForCausalLM":
                 self.tokenizer_mode = "ergo"
+            elif arch == "Ernie5_5_MoeForCausalLM":
+                self.tokenizer_mode = "ernie5_5"
             elif arch in (
                 "InklingForCausalLM",
                 "InklingForConditionalGeneration",

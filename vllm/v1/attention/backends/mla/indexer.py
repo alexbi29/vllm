@@ -63,6 +63,10 @@ logger = init_logger(__name__)
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
 
 
+# Model types whose MXFP4 indexer cache is validated on SM120.
+_SM120_FP4_INDEXER_MODEL_TYPES = ("ernie5_5_moe",)
+
+
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """Whether the DeepSeek sparse indexer should use the MXFP4 K cache."""
     kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
@@ -100,10 +104,21 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        # DeepGEMM's SM120 MXFP4 MQA logits kernels (prefill and paged decode)
+        # read the cache; only models whose MXFP4 cache writes and indexer
+        # paths are validated on SM120 opt in, others keep the error below.
+        model_config = vllm_config.model_config
+        if (
+            model_config is not None
+            and model_config.hf_config.model_type in _SM120_FP4_INDEXER_MODEL_TYPES
+        ):
+            return True
     if use_fp4 and not current_platform.is_device_capability_family(100):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
+            "(sm_10x, e.g. B200/GB200); on sm_120 (consumer Blackwell) only "
+            f"{', '.join(_SM120_FP4_INDEXER_MODEL_TYPES)} supports it, and "
             "earlier architectures are not supported."
         )
     return use_fp4
@@ -939,9 +954,14 @@ def _supports_varlen_paged_mqa_logits() -> bool:
 
 
 def _supports_flattened_device_query_lens() -> bool:
+    # One single-token row per query (device-built metadata) on DeepGEMM's
+    # generic paged MQA logits kernel; SM100 takes the varlen form instead.
     return (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+        )
         and has_deep_gemm()
     )
 

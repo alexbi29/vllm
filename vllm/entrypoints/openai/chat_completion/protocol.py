@@ -696,7 +696,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
-        return ChatParams(
+        params = ChatParams(
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
@@ -712,6 +712,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
             parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
         )
+        from vllm.models.ernie5_5.hooks import without_injected_enable_thinking
+
+        return without_injected_enable_thinking(params, self.chat_template_kwargs)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         if self.max_completion_tokens is not None:

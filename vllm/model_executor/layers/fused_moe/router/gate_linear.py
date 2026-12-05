@@ -30,7 +30,7 @@ class GateLinear(ReplicatedLinear):
        any shape w/ K divisible by 8)
     2. fp32 specialized kernel (bf16/fp32 in, fp32 out; SM90+
        model-specific shapes and batch limits, gfx950 any shape with M<=32)
-    3. cuteDSL ll_fp32w_gemm (SM90+, M<=32, bf16/fp32 in, fp32 out,
+    3. cuteDSL ll_fp32w_gemm (SM90+ and SM120, M<=32, bf16/fp32 in, fp32 out,
        any shape)
     4. bf16x3 CuteDSL kernel (SM90 or SM100, bf16 in, fp32 weight)
     5. ROCm bf16x3 router GEMM (gfx950, bf16 in, fp32 weight, fp32 out,
@@ -200,15 +200,27 @@ class GateLinear(ReplicatedLinear):
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
                 is_available as is_ll_bf16_gemm_available,
             )
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
-                is_available as is_ll_fp32w_gemm_available,
-            )
 
             self.allow_ll_bf16_gemm = (
                 is_ll_bf16_gemm_available()
                 and self.weight.dtype == torch.bfloat16
                 and self.out_dtype == torch.float32
             )
+        # ll_fp32w needs only the PDL and cluster support SM120 also has: there
+        # it replaces a cuBLAS fp32 GEMM ~4x slower for M <= 32, with a smaller
+        # error against the fp64 product.
+        self._allow_ll_fp32w_router_gemm = can_use_specialized_kernels or (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability((12, 0))
+            and self.is_unquantized
+            and not bias
+            and not batch_invariant
+        )
+        if self._allow_ll_fp32w_router_gemm:
+            from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
+                is_available as is_ll_fp32w_gemm_available,
+            )
+
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32
@@ -278,15 +290,17 @@ class GateLinear(ReplicatedLinear):
             from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
                 is_available as is_ll_bf16_gemm_available,
             )
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
-                is_available as is_ll_fp32w_gemm_available,
-            )
 
             self.allow_ll_bf16_gemm = (
                 is_ll_bf16_gemm_available()
                 and self.weight.dtype == torch.bfloat16
                 and out_dtype == torch.float32
             )
+        if self._allow_ll_fp32w_router_gemm:
+            from vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w import (
+                is_available as is_ll_fp32w_gemm_available,
+            )
+
             self.allow_ll_fp32w_gemm = (
                 is_ll_fp32w_gemm_available()
                 and self.weight.dtype == torch.float32
@@ -345,7 +359,7 @@ class GateLinear(ReplicatedLinear):
             )
             return self._return(output)
 
-        # Tier 3: cuteDSL ll_fp32w_gemm (SM90+, bf16/fp32 in, fp32 out)
+        # Tier 3: cuteDSL ll_fp32w_gemm (SM90+ and SM120, bf16/fp32 in, fp32 out)
         if (
             self.allow_ll_fp32w_gemm
             and x.shape[0] <= 32

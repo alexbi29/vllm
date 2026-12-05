@@ -54,6 +54,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         attn_type: str,
         kv_sharing_target_layer_name: str | None,
         indexer: "Indexer | None" = None,
+        sinks: torch.Tensor | None = None,
         **mla_args,
     ) -> None:
         if any([alibi_slopes, sliding_window, logits_soft_cap]):
@@ -97,17 +98,29 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             )
         self.kv_scale_format = _kv_scale_format_for_model(model_type)
 
-        from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+        from vllm.utils.flashinfer import (
+            cache_flashinfer_sparse_mla_sm120_store_path,
+            has_flashinfer_sparse_mla_sm120,
+        )
 
         if not has_flashinfer_sparse_mla_sm120():
             raise RuntimeError(
                 "FLASHINFER_MLA_SPARSE_SM120 requires FlashInfer's "
                 "sparse MLA decode API."
             )
+        cache_flashinfer_sparse_mla_sm120_store_path()
         assert self.topk_indices_buffer is not None
 
         self.supports_quant_query_input = False
         self._workspace_buffer: torch.Tensor | None = None
+        # Per-head attention sink (natural-log logit, float32), folded into
+        # the softmax denominator: out *= sigmoid(lse - sink).
+        if sinks is not None:
+            assert sinks.shape == (num_heads,) and sinks.dtype == torch.float32, (
+                f"sinks must be float32 [{num_heads}], got "
+                f"{sinks.dtype} {tuple(sinks.shape)}"
+            )
+        self.sinks = sinks
 
     def forward_mqa(
         self,
@@ -204,11 +217,16 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
             ),
         )
+        # Flat-row indices address the same bytes under any page size. 64-row
+        # pages select the SM120 decode kernels' fixed-page instantiations;
+        # blocks that are not whole 64-row pages apart (row-aligned pool blocks)
+        # leave a row count those pages cannot tile, so one-row pages, which
+        # the runtime page-size kernels take, view them instead.
+        page_rows = 64 if kv_rows.shape[0] % 64 == 0 else 1
         return (
             self._run_mqa_kernel(
                 q,
-                # The SM120 kernels are built for 64-row pages only.
-                kv_rows.view(-1, 64, kv_rows.shape[-1]),
+                kv_rows.view(-1, page_rows, kv_rows.shape[-1]),
                 topk_indices_physical,
             ),
             None,
@@ -249,6 +267,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             bmm1_scale=self.scale,
             bmm2_scale=1.0,
             sparse_mla_top_k=sparse_capacity,
+            sinks=self.sinks,
             kv_scale_format=self.kv_scale_format,
         )
         return out.squeeze(1)
