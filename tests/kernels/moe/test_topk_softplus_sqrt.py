@@ -8,7 +8,6 @@ import torch.nn.functional as F
 
 import vllm._custom_ops as ops
 from tests.kernels.utils import assert_kernel_traps
-from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
     get_routing_method_type,
