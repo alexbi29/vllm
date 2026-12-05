@@ -87,7 +87,7 @@ def _kda_restrictions(vllm_config) -> list[str]:
             "KDA cache dtypes other than a BF16 conv state and an FP32 recurrent "
             "state (mamba cache dtype)"
         )
-    if cache.use_replayssm or cache.use_kda_recoverssm:
+    if cache.use_replayssm or cache.use_recoverssm:
         reasons.append("ReplaySSM / RecoverSSM (--use-replayssm)")
     return reasons
 
