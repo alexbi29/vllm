@@ -1,5 +1,9 @@
 # Quantization
 
+For the retained DeepSeek-V4-Flash SM120 compression/performance work,
+native build instructions and qualification boundaries, see the
+[DeepSeek V4 Flash notes](../../models/deepseek_v4_flash.md).
+
 Quantization trades off model precision for smaller memory footprint, allowing large models to be run on a wider range of devices.
 
 !!! tip
@@ -61,6 +65,31 @@ MarlinExperts runs QuantKey(...) activations as unquantized. Set VLLM_STRICT_QUA
 Set `VLLM_STRICT_QUANT_SCHEME=1` (default `0`) to forbid these fallbacks. Kernel selection then skips kernels that would not run the requested activation quantization and continues down the priority list, so it can still land on a slower kernel that does (for example NVFP4 emulation). If no kernel is left, or an explicitly requested `--moe-backend` / `--linear-backend` cannot run the scheme, startup fails with the reason. Humming input-schema fallbacks are forbidden the same way.
 
 Strict mode only covers dropping or changing a requested activation quantization at kernel selection. It does not cover backends that add activation quantization to a weight-only request, or per-shape and per-batch-size fallbacks inside a selected kernel.
+
+## Lossless MXFP4 Expert Scale Compression
+
+DeepGEMM MXFP4 MoE models can retain expert scales in compressed GPU memory:
+
+```bash
+vllm serve <mxfp4-model> \
+  --moe-backend deep_gemm \
+  --kernel-config '{"mxfp4_scale_compression":true}'
+```
+
+This loads ordinary checkpoints and compresses the native exponent bytes,
+preserving weights and scales exactly. Active local experts are decoded into
+shared scratch before the existing DeepGEMM kernels. Savings depend on the
+scale distribution; incompressible layers keep their original scales. Decoding
+adds overhead, so benchmark the memory and throughput tradeoff for your workload.
+Savings also require scratch reuse across layers with the same scale geometry;
+a geometry used by only one layer can consume additional memory.
+
+The option defaults to off and supports expert parallelism. Draft layers stay
+uncompressed. EPLB and overlapping microbatches are unsupported, as are weight
+reload/update/reset, checksums, state export, level-2 sleep and weight discard.
+CPU weight offload via `--cpu-offload-gb` requires UVA; its non-UVA fallback is
+rejected before model loading because it exports and copies parameters during
+inference. CPU KV offload is unaffected.
 
 ## Supported Hardware
 

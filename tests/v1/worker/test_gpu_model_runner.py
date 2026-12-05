@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 import vllm.model_executor.model_loader.reload.inplace as reload_inplace_module
+from vllm.config import VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
@@ -530,6 +531,7 @@ def test_reload_weights_path_replaces_object_storage_source(monkeypatch):
 
     vllm_config = SimpleNamespace(
         lora_config=None,
+        kernel_config=VllmConfig().kernel_config,
         load_config=SimpleNamespace(load_format="runai_streamer", device=None),
         device_config=SimpleNamespace(device="cpu"),
         model_config=SimpleNamespace(

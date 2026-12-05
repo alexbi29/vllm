@@ -340,6 +340,12 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    embed_tokens_host: bool = False
+    """Keep the input embedding table in pinned host memory, read in place by the
+    GPU through UVA, for models that support it (DeepSeek-V4). A draft that
+    aliases the target's embedding shares it. Lossless; frees the table's
+    device memory for the KV cache."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -407,6 +413,26 @@ class KernelConfig:
     handles all FP8 attention and BF16 prefill.
     BF16 decode uses PrimTS for MTP=3/Q=4 batches with at least 32 requests,
     using the padded batch size for full CUDA graphs.
+    """
+
+    mxfp4_scale_compression: bool = False
+    """Keep DeepGEMM MXFP4 expert scales losslessly compressed on GPU.
+
+    Loads ordinary checkpoints and decodes active experts into shared scratch.
+    Currently excludes draft layers (see `mxfp4_scale_compression_draft`), EPLB
+    and overlapping microbatches.
+    Weight reload, mutation, checksums and state export are unsupported.
+    CPU weight offload via cpu_offload_gb requires UVA; CPU KV offload is unaffected.
+    """
+
+    mxfp4_scale_compression_draft: bool = False
+    """Also compress the expert scales of a separately loaded speculative draft
+    model (e.g. ERNIE 5.5's bundled DSpark draft).
+
+    Requires `mxfp4_scale_compression`. Draft experts share the target's decode
+    scratch, which is safe because draft and target forwards never overlap.
+    Draft experts on a backend other than DeepGEMM keep their scales; MTP
+    layers inside the target model stay excluded.
     """
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
@@ -576,6 +602,27 @@ class KernelConfig:
 
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)
+        if self.mxfp4_scale_compression_draft and not self.mxfp4_scale_compression:
+            raise ValueError(
+                "mxfp4_scale_compression_draft requires mxfp4_scale_compression"
+            )
+        if self.mxfp4_scale_compression:
+            offload = vllm_config.offload_config
+            uses_uva_backend = offload.offload_backend == "uva" or (
+                offload.offload_backend == "auto"
+                and offload.prefetch.offload_group_size == 0
+            )
+            if uses_uva_backend and offload.uva.cpu_offload_gb > 0:
+                from vllm import envs
+                from vllm.utils.platform_utils import is_uva_available
+
+                if not is_uva_available() or envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA:
+                    raise ValueError(
+                        "MXFP4 scale compression does not support CPU weight "
+                        "offload without UVA. Enable UVA or disable CPU weight "
+                        "offload or scale compression."
+                    )
+
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
