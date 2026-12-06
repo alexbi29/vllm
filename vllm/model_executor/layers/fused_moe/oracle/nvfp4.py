@@ -254,9 +254,9 @@ def select_nvfp4_moe_backend(
     from vllm.config import get_current_vllm_config_or_none
 
     runtime_config = get_current_vllm_config_or_none()
-    if (
-        runtime_config is not None
-        and runtime_config.kernel_config.nvfp4_scale_compression
+    if runtime_config is not None and (
+        runtime_config.kernel_config.nvfp4_scale_compression
+        or runtime_config.kernel_config.qwen4_exp_sm120_moe_tactics
     ):
         AVAILABLE_BACKENDS = [NvFp4MoeBackend.FLASHINFER_CUTLASS]
     else:
