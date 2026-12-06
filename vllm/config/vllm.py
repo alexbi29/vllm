@@ -100,6 +100,8 @@ _QWEN3_5_ARCHITECTURES = frozenset(
 _QWEN4EXP_RECOVERSSM_ARCHS = (
     "Qwen4ExpForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    # Qwen4 MoE checkpoints (Qwen4-35B-A3B) load through the same model class.
+    "Qwen4MoeForConditionalGeneration",
     "Qwen4ExpMTP",
 )
 
