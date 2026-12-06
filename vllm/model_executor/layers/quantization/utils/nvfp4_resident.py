@@ -20,11 +20,15 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
-# Offline FlashInfer CUTLASS (GEMM1, GEMM2) tactics for Qwen3.8-Flash-Next
-# E512/top10/H2560 NVFP4 experts on SM120, keyed by the per-rank expert shapes
-# (w13_weight, w2_weight) and then by row count. TP1 holds I=640 per rank and
-# TP2 I=320 (TP1 measured on FlashInfer 0.7.2, TP2 on 0.7.4, both at 450 W with
-# deterministic finalization). Row counts without an entry use default dispatch.
+# Offline FlashInfer CUTLASS (GEMM1, GEMM2) tactics for Qwen4Exp NVFP4 experts
+# on SM120, keyed by the per-rank expert shapes (w13_weight, w2_weight) and then
+# by row count. Row counts without an entry use default dispatch.
+# - Qwen3.8-Flash-Next E512/top10/H2560: TP1 holds I=640 per rank and TP2
+#   I=320 (TP1 measured on FlashInfer 0.7.2, TP2 on 0.7.4, both at 450 W with
+#   deterministic finalization).
+# - Qwen4-35B-A3B E256/top8/H2048: TP1 holds I=512 per rank and TP2 I=256
+#   (measured on FlashInfer 0.7.6.post1 at 300 W with deterministic
+#   finalization; rows are the MTP3 verify batches and the 4096-token chunk).
 _SM120_MOE_TACTICS: dict[
     tuple[tuple[int, ...], tuple[int, ...]], dict[int, tuple[int, int]]
 ] = {
@@ -50,6 +54,39 @@ _SM120_MOE_TACTICS: dict[
         8191: (2, 26),
         8192: (2, 26),
     },
+    ((256, 1024, 1024), (256, 2048, 256)): {
+        4: (13, 29),
+        8: (13, 29),
+        16: (13, 29),
+        24: (13, 29),
+        32: (13, 29),
+        40: (12, 28),
+        48: (12, 28),
+        56: (13, 29),
+        64: (13, 29),
+        2048: (15, 30),
+        4096: (10, 26),
+    },
+    ((256, 512, 1024), (256, 2048, 128)): {
+        4: (13, 29),
+        8: (13, 29),
+        16: (13, 28),
+        24: (13, 28),
+        32: (13, 28),
+        40: (12, 28),
+        48: (12, 28),
+        56: (13, 28),
+        64: (12, 28),
+        2048: (14, 26),
+        4096: (8, 26),
+    },
+}
+# Routed experts per token of each table's model; a table applies only to it.
+_SM120_MOE_TACTICS_TOP_K: dict[tuple[tuple[int, ...], tuple[int, ...]], int] = {
+    ((512, 1280, 1280), (512, 2560, 320)): 10,
+    ((512, 640, 1280), (512, 2560, 160)): 10,
+    ((256, 1024, 1024), (256, 2048, 256)): 8,
+    ((256, 512, 1024), (256, 2048, 128)): 8,
 }
 # Tensor-parallel sizes whose per-rank shapes have a measured table.
 _SM120_MOE_TACTICS_TP_SIZES = (1, 2)
@@ -73,7 +110,8 @@ def _validated_sm120_moe_tactics(
     if table is None:
         raise ValueError(
             "SM120 MoE tactics are measured for Qwen3.8-Flash-Next E512/top10/H2560 "
-            f"experts at TP1 or TP2, not per-rank shapes {shapes}"
+            "and Qwen4-35B-A3B E256/top8/H2048 experts at TP1 or TP2, not per-rank "
+            f"shapes {shapes}"
         )
     # Qualify the native tactic inventory below after the dependency check.
     if flashinfer.__version__ not in _SM120_MOE_TACTICS_FLASHINFER:
@@ -89,7 +127,7 @@ def _validated_sm120_moe_tactics(
                 x_dtype=torch.uint8,
                 weight_dtype=torch.long,
                 output_dtype=torch.bfloat16,
-                top_k=10,
+                top_k=_SM120_MOE_TACTICS_TOP_K[shapes],
                 tp_size=1,
                 tp_rank=0,
                 ep_size=1,
@@ -182,6 +220,84 @@ class ResidentNvfp4Scales:
         decode_palette_pair(self.codecs, self.scratch, ids)
 
 
+def _select_sm120_moe_tactics(config, experts, layer, device):
+    if not getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False):
+        return None
+    expert_shapes = (tuple(layer.w13_weight.shape), tuple(layer.w2_weight.shape))
+    if (
+        expert_shapes not in _SM120_MOE_TACTICS
+        or experts.out_dtype != torch.bfloat16
+        or experts.moe_config.experts_per_token
+        != _SM120_MOE_TACTICS_TOP_K[expert_shapes]
+    ):
+        raise ValueError(
+            "SM120 MoE tactics require BF16 NVFP4 experts measured per rank: "
+            "Qwen3.8-Flash-Next E512/top10/H2560 with I640 (TP1) or I320 (TP2), "
+            "or Qwen4-35B-A3B E256/top8/H2048 with I512 (TP1) or I256 (TP2)"
+        )
+    return _validated_sm120_moe_tactics(device.index, expert_shapes)
+
+
+def _is_qwen4_exp_backbone_layer(config, layer) -> bool:
+    if config.model_config.hf_text_config.model_type != "qwen4_exp_text":
+        return False
+    from vllm.compilation import backends
+
+    # Draft (MTP) experts keep default dispatch.
+    if backends.model_tag != "backbone":
+        return False
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.", layer.layer_name)
+    return not (
+        match and int(match[1]) >= config.model_config.hf_text_config.num_hidden_layers
+    )
+
+
+def prepare_sm120_moe_tactics(experts, layer) -> dict[int, tuple[int, int]] | None:
+    """Offline SM120 tactics for experts whose scales stay uncompressed.
+
+    With `nvfp4_scale_compression` the resident scales carry the tactics
+    instead; both use deterministic (non-fused) finalization."""
+    config = get_current_vllm_config_or_none()
+    if (
+        config is None
+        or not getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False)
+        or config.kernel_config.nvfp4_scale_compression
+        or experts.weight_quant_dtype != "nvfp4"
+        or not _is_qwen4_exp_backbone_layer(config, layer)
+    ):
+        return None
+    return _select_sm120_moe_tactics(config, experts, layer, layer.w13_weight.device)
+
+
+def validate_sm120_moe_tactics(config):
+    """Tactics without scale compression: FlashInfer CUTLASS NVFP4 experts of a
+    Qwen4Exp model on SM120, each rank holding every expert (no EP)."""
+    from vllm.platforms import current_platform
+
+    model = config.model_config
+    parallel = config.parallel_config
+    if (
+        model is None
+        or model.hf_text_config.model_type != "qwen4_exp_text"
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
+        or config.kernel_config.moe_backend not in ("auto", "flashinfer_cutlass")
+    ):
+        raise ValueError(
+            "Qwen4Exp SM120 MoE tactics require Qwen4Exp on SM120 with FlashInfer "
+            "CUTLASS"
+        )
+    if (
+        parallel.enable_expert_parallel
+        or parallel.enable_eplb
+        or parallel.tensor_parallel_size not in _SM120_MOE_TACTICS_TP_SIZES
+    ):
+        raise ValueError(
+            "qwen4_exp_sm120_moe_tactics are measured for TP1 and TP2 expert "
+            "shapes without expert parallelism"
+        )
+
+
 def prepare_resident_nvfp4_scales(experts, layer):
     config = get_current_vllm_config_or_none()
     if config is None or not config.kernel_config.nvfp4_scale_compression:
@@ -234,18 +350,7 @@ def prepare_resident_nvfp4_scales(experts, layer):
     )
     codecs = tuple(c.to_gpu(device) for c in encoded)
     resident = ResidentNvfp4Scales(codecs, scratch, all_ids, selected)
-    if getattr(config.kernel_config, "qwen4_exp_sm120_moe_tactics", False):
-        expert_shapes = (tuple(layer.w13_weight.shape), tuple(layer.w2_weight.shape))
-        if (
-            expert_shapes not in _SM120_MOE_TACTICS
-            or experts.out_dtype != torch.bfloat16
-            or experts.moe_config.experts_per_token != 10
-        ):
-            raise ValueError(
-                "SM120 MoE tactics require BF16 NVFP4 E512/top10/H2560 experts "
-                "with I640 (TP1) or I320 (TP2) per rank"
-            )
-        resident.moe_tactics = _validated_sm120_moe_tactics(device.index, expert_shapes)
+    resident.moe_tactics = _select_sm120_moe_tactics(config, experts, layer, device)
     decode_palette_pair(codecs, scratch, all_ids)
     experts.quant_config._w1.scale = scratch[0].view(torch.float8_e4m3fn)
     experts.quant_config._w2.scale = scratch[1].view(torch.float8_e4m3fn)
