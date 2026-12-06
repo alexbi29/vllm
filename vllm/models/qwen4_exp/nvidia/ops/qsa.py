@@ -670,6 +670,7 @@ def _select_config(
     use_prefill_config: bool,
     num_columns: int,
     is_fp8: bool = False,
+    group_size: int | None = None,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -685,14 +686,27 @@ def _select_config(
         from vllm.config import get_current_vllm_config_or_none
 
         config = get_current_vllm_config_or_none()
-        if (
+        sm120_prefill = (
             config is not None
             and config.kernel_config.qwen4_exp_sm120_qsa_prefill
             and use_prefill_config
             and not is_fp8
-            and num_kv_heads == 2
-            and num_rows >= 2048
+        )
+        # One-split BF16 prefills, measured per query-group size: 12 query
+        # heads per KV head (Qwen3.8-Flash-Next) take 4 warps; 8 (Qwen4-35B-A3B,
+        # 16/2 heads at TP1 and 8/1 at TP2) take 1 warp, 16-18% faster than
+        # the default table from 2048 rows at TP1 and 4096 rows at TP2.
+        if (
+            sm120_prefill
+            and group_size is not None
+            and group_size <= 8
+            and (
+                (num_kv_heads == 2 and num_rows >= 2048)
+                or (num_kv_heads == 1 and num_rows >= 4096)
+            )
         ):
+            BLOCK_N, target_splits, num_warps = 32, 1, 1
+        elif sm120_prefill and num_kv_heads == 2 and num_rows >= 2048:
             BLOCK_N, target_splits, num_warps = 32, 1, 4
         else:
             BLOCK_N, target_splits, num_warps = _select_sm120_config(
@@ -949,7 +963,12 @@ def _qsa_sparse_paged_splitk(
     block_topk = indices.shape[1]
     selection_width = qsa_selection_width(block_topk, compress_ratio)
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        is_fp8,
+        group_size,
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1070,7 +1089,12 @@ def warmup_qsa_sparse_paged_attention(
     # Every config the dispatch can pick for this group size.
     profiles = {
         _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
+            num_rows,
+            num_kv_heads,
+            use_prefill_config,
+            selection_width,
+            is_fp8,
+            group_size,
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
