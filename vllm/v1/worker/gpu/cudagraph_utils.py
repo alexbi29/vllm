@@ -315,6 +315,7 @@ class CudaGraphManager:
         ) in (
             "Qwen4ExpForCausalLM",
             "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
             "Qwen4ExpMTP",
         ):
             max_gdn_recoverssm_tokens = (
