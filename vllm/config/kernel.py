@@ -352,7 +352,10 @@ class KernelConfig:
     """Use measured BF16 small-row projection plans for Qwen4Exp on SM120."""
 
     qwen4_exp_sm120_moe_tactics: bool = False
-    """Use offline CUTLASS tactics with resident Qwen4Exp NVFP4 scales."""
+    """Use offline FlashInfer CUTLASS tactics for Qwen4Exp NVFP4 experts on SM120,
+    with or without `nvfp4_scale_compression`; finalization becomes the
+    deterministic FP32 reduction. Measured for Qwen3.8-Flash-Next and
+    Qwen4-35B-A3B experts at TP1 and TP2."""
 
     qwen4_exp_sm120_qsa_prefill: bool = False
     """Use one-split BF16 QSA prefills for two KV heads on SM120."""
@@ -597,9 +600,11 @@ class KernelConfig:
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)
         if self.qwen4_exp_sm120_moe_tactics and not self.nvfp4_scale_compression:
-            raise ValueError(
-                "Qwen4Exp SM120 MoE tactics require nvfp4_scale_compression"
+            from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+                validate_sm120_moe_tactics,
             )
+
+            validate_sm120_moe_tactics(vllm_config)
         if self.nvfp4_scale_compression:
             from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
                 validate_nvfp4_scale_compression,
