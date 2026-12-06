@@ -10,7 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import (
+    KernelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -2060,6 +2065,13 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(
             2048, 24, 2, 1728, True, 63, "bf16", True, id="sm120_one_split_replay_page"
         ),
+        # Qwen4-35B-A3B (8 query heads per KV head): TP1 16/2 heads, TP2 8/1.
+        pytest.param(
+            2048, 16, 2, 1088, True, 63, "bf16", True, id="sm120_group8_tp1_r2048"
+        ),
+        pytest.param(
+            4096, 8, 1, 1088, True, 63, "bf16", True, id="sm120_group8_tp2_r4096"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
         pytest.param(1, 24, 2, 1600, True, 2, "fp8", False, id="tp1_r1_fp8"),
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", False, id="tp1_r128_fp8"),
@@ -2194,7 +2206,13 @@ def test_qsa_sparse_paged_attention_correctness(
     ):
         if sm120_prefill_tuned and current_platform.get_device_capability() == (12, 0):
             assert (
-                qsa_ops._select_config(num_rows, num_kv_heads, True, selection_width)[3]
+                qsa_ops._select_config(
+                    num_rows,
+                    num_kv_heads,
+                    True,
+                    selection_width,
+                    group_size=num_query_heads // num_kv_heads,
+                )[3]
                 == 1
             )
         # Poisoned out buffer: the assert below fails if any actual row is left
@@ -3118,3 +3136,75 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+# SM120 split-K config selection (host-only; no GPU needed).
+SM120_CONFIG_WIDTH = 2052  # 512 blocks of 4 plus the open group's tail
+
+
+@pytest.fixture
+def sm120_host(monkeypatch):
+    monkeypatch.setattr(qsa_ops, "_is_sm120", lambda: True)
+
+
+def _sm120_qsa_config(prefill_option, *args, **kwargs):
+    with set_current_vllm_config(
+        VllmConfig(
+            kernel_config=KernelConfig(qwen4_exp_sm120_qsa_prefill=prefill_option)
+        )
+    ):
+        block_n, num_warps, _, num_splits = qsa_ops._select_config(*args, **kwargs)
+    return block_n, num_warps, num_splits
+
+
+@pytest.mark.parametrize(
+    ("kv_heads", "rows", "expected"),
+    [
+        # Qwen4-35B-A3B, 8 query heads per KV head: one split, one warp.
+        (2, 2048, (32, 1, 1)),
+        (2, 4096, (32, 1, 1)),
+        (1, 4096, (32, 1, 1)),
+    ],
+)
+def test_group8_prefill_takes_one_split_one_warp(sm120_host, kv_heads, rows, expected):
+    assert (
+        _sm120_qsa_config(True, rows, kv_heads, True, SM120_CONFIG_WIDTH, False, 8)
+        == expected
+    )
+
+
+def test_group8_short_tp2_chunks_keep_the_default_table(sm120_host):
+    default = _sm120_qsa_config(False, 2048, 1, True, SM120_CONFIG_WIDTH, False, 8)
+    assert (
+        _sm120_qsa_config(True, 2048, 1, True, SM120_CONFIG_WIDTH, False, 8) == default
+    )
+
+
+def test_flash_next_group12_keeps_its_four_warp_plan(sm120_host):
+    assert _sm120_qsa_config(True, 4096, 2, True, SM120_CONFIG_WIDTH, False, 12) == (
+        32,
+        4,
+        1,
+    )
+    # Callers that do not pass a group size keep the original rule.
+    assert _sm120_qsa_config(True, 4096, 2, True, SM120_CONFIG_WIDTH, False) == (
+        32,
+        4,
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefill_option", "use_prefill_config", "is_fp8"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+def test_option_off_decode_and_fp8_keep_the_default_table(
+    sm120_host, prefill_option, use_prefill_config, is_fp8
+):
+    tuned = _sm120_qsa_config(
+        prefill_option, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
+    )
+    default = _sm120_qsa_config(
+        False, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
+    )
+    assert tuned == default
