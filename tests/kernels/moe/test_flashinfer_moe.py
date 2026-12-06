@@ -56,15 +56,30 @@ MNK_FACTORS = [
 @pytest.mark.skipif(
     not current_platform.is_device_capability(120), reason="SM120 tactic plans"
 )
-@pytest.mark.parametrize("m", [4, 8, 16, 64, 2048, 6912, 8000, 8191, 8192])
-@pytest.mark.parametrize("intermediate", [640, 320], ids=["tp1", "tp2"])
+@pytest.mark.parametrize(
+    ("experts", "top_k", "hidden", "intermediate", "m"),
+    [
+        # Qwen3.8-Flash-Next E512/top10/H2560: TP1 I640, TP2 I320 per rank.
+        *(
+            (512, 10, 2560, intermediate, m)
+            for intermediate in (640, 320)
+            for m in (4, 8, 16, 64, 2048, 6912, 8000, 8191, 8192)
+        ),
+        # Qwen4-35B-A3B E256/top8/H2048: TP1 I512, TP2 I256 per rank.
+        *(
+            (256, 8, 2048, intermediate, m)
+            for intermediate in (512, 256)
+            for m in (4, 8, 16, 24, 32, 40, 48, 56, 64, 2048, 4096)
+        ),
+    ],
+)
 @torch.inference_mode()
 def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
-    m, intermediate, monkeypatch, workspace_init
+    experts, top_k, hidden, intermediate, m, monkeypatch, workspace_init
 ):
     """Tactics must track new routes and exactly repeat unchanged graph inputs.
 
-    The TP2 case uses one rank's shard (I=320) of the same experts."""
+    TP2 cases use one rank's shard (half the intermediate size) of the experts."""
     from types import SimpleNamespace
 
     from vllm.compilation import backends
@@ -78,15 +93,15 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
     config = VllmConfig()
     with set_current_vllm_config(config):
         w1, w2, quant = make_test_quant_config(
-            512, intermediate, 2560, torch.bfloat16, "nvfp4", make_gate=True
+            experts, intermediate, hidden, torch.bfloat16, "nvfp4", make_gate=True
         )
         moe = FusedMoEConfig(
-            num_experts=512,
-            experts_per_token=10,
-            hidden_dim=2560,
+            num_experts=experts,
+            experts_per_token=top_k,
+            hidden_dim=hidden,
             intermediate_size=intermediate,
-            num_local_experts=512,
-            num_logical_experts=512,
+            num_local_experts=experts,
+            num_logical_experts=experts,
             activation=MoEActivation.SILU,
             device="cuda",
             moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
@@ -94,7 +109,7 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
             routing_method=RoutingMethodType.TopK,
             max_num_tokens=m,
         )
-        experts = FlashInferExperts(moe_config=moe, quant_config=quant)
+        fi_experts = FlashInferExperts(moe_config=moe, quant_config=quant)
         kernel = FusedMoEKernel(
             maybe_make_prepare_finalize(
                 moe=moe,
@@ -102,9 +117,9 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
                 allow_new_interface=True,
                 use_monolithic=False,
             ),
-            experts,
+            fi_experts,
         )
-        original = (experts.w1_scale, experts.w2_scale)
+        original = (fi_experts.w1_scale, fi_experts.w2_scale)
         layer = torch.nn.Module()
         layer.layer_name = "model.layers.0.mlp.experts"
         for name, value in zip(
@@ -130,13 +145,13 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
             lambda: compression_config,
         )
         monkeypatch.setattr(backends, "model_tag", "backbone")
-        resident = nvfp4_resident.prepare_resident_nvfp4_scales(experts, layer)
+        resident = nvfp4_resident.prepare_resident_nvfp4_scales(fi_experts, layer)
         assert resident is not None and m in resident.moe_tactics
-        compressed = (experts.w1_scale, experts.w2_scale)
-        experts._nvfp4_resident = resident
-        a = torch.randn(m, 2560, device="cuda", dtype=torch.bfloat16) * 0.1
-        scores = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
-        weights, ids, _ = fused_topk(a, scores, 10, renormalize=True)
+        compressed = (fi_experts.w1_scale, fi_experts.w2_scale)
+        fi_experts._nvfp4_resident = resident
+        a = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+        scores = torch.randn(m, experts, device="cuda", dtype=torch.bfloat16)
+        weights, ids, _ = fused_topk(a, scores, top_k, renormalize=True)
 
         def run():
             return kernel.apply(
@@ -146,7 +161,7 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
                 topk_weights=weights,
                 topk_ids=ids,
                 activation=MoEActivation.SILU,
-                global_num_experts=512,
+                global_num_experts=experts,
                 expert_map=None,
                 apply_router_weight_on_input=False,
             )
@@ -158,14 +173,14 @@ def test_qwen4_exp_resident_tactics_graph_replays_new_routes(
         for _ in range(3):
             a.copy_(torch.randn_like(a) * 0.1)
             scores.normal_()
-            next_weights, next_ids, _ = fused_topk(a, scores, 10, renormalize=True)
+            next_weights, next_ids, _ = fused_topk(a, scores, top_k, renormalize=True)
             weights.copy_(next_weights)
             ids.copy_(next_ids)
-            experts._nvfp4_resident = None
+            fi_experts._nvfp4_resident = None
             quant._w1.scale, quant._w2.scale = original
             reference = run().clone()
             quant._w1.scale, quant._w2.scale = compressed
-            experts._nvfp4_resident = resident
+            fi_experts._nvfp4_resident = resident
             for scratch in resident.scratch:
                 scratch.fill_(0xA5)
             graph.replay()
