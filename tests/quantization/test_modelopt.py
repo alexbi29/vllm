@@ -2478,3 +2478,49 @@ def test_nvfp4_scale_compression_parallel_scope(monkeypatch, tp, ep, tactics, er
     else:
         with pytest.raises(ValueError, match=error):
             validate_nvfp4_scale_compression(config)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "sm120", "backend", "tp", "ep", "error"),
+    [
+        ("qwen4_exp_text", True, "auto", 1, False, None),
+        ("qwen4_exp_text", True, "flashinfer_cutlass", 2, False, None),
+        ("qwen4_exp_text", True, "auto", 2, True, "without expert parallelism"),
+        ("qwen4_exp_text", True, "auto", 4, False, "measured for TP1 and TP2"),
+        ("qwen4_exp_text", True, "marlin", 1, False, "FlashInfer CUTLASS"),
+        ("qwen4_exp_text", False, "auto", 1, False, "on SM120"),
+        ("qwen3_next", True, "auto", 1, False, "require Qwen4Exp"),
+    ],
+)
+def test_sm120_moe_tactics_scope_without_compression(
+    monkeypatch, model_type, sm120, backend, tp, ep, error
+):
+    """MoE tactics alone (scales uncompressed) need Qwen4Exp FlashInfer CUTLASS
+    experts on SM120 with a measured TP1/TP2 per-rank shape and no EP."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+        validate_sm120_moe_tactics,
+    )
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda c: sm120 and c == 120
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type)
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, enable_expert_parallel=ep, enable_eplb=False
+        ),
+        kernel_config=SimpleNamespace(
+            moe_backend=backend,
+            qwen4_exp_sm120_moe_tactics=True,
+            nvfp4_scale_compression=False,
+        ),
+    )
+    if error is None:
+        validate_sm120_moe_tactics(config)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_sm120_moe_tactics(config)
