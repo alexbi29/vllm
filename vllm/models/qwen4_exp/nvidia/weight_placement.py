@@ -38,11 +38,21 @@ def move_embedding_to_host(embed: VocabParallelEmbedding) -> int:
     return nbytes
 
 
+# Class names before upstream #68505 split the FP8 kernels into `fp8/`.
+_LEGACY_FP8_BLOCK_KERNEL_NAMES = {
+    "CutlassFp8BlockScaledMMKernel": "CutlassFp8BlockLinearKernel",
+    "DeepGemmFp8BlockScaledMMKernel": "DeepGemmFp8BlockLinearKernel",
+    "FlashInferFp8BlockScaledMMKernel": "FlashInferFp8BlockLinearKernel",
+    "TritonFp8BlockScaledMMKernel": "TritonFp8BlockLinearKernel",
+}
+
+
 def _fp8_block_kernel(name: str):
     if not name:
         return None
     from vllm.model_executor.kernels import linear as kernels
 
+    name = _LEGACY_FP8_BLOCK_KERNEL_NAMES.get(name, name)
     for candidates in kernels._POSSIBLE_FP8_BLOCK_KERNELS.values():
         for kernel in candidates:
             if kernel.__name__ == name:

@@ -248,7 +248,7 @@ Two lossless capacity/latency options are independent of the kernel config:
   less KV cache.
 
 `VLLM_QWEN4_EXP_FP8_DENSE=<regex>` (optionally with
-`VLLM_QWEN4_EXP_FP8_DENSE_KERNEL=CutlassFp8BlockScaledMMKernel`) requantizes
+`VLLM_QWEN4_EXP_FP8_DENSE_KERNEL=CutlassFp8BlockLinearKernel`) requantizes
 matching BF16 target projections, e.g. `linear_attn\.(in_proj_qkvz|out_proj)$`,
 to 128x128-block FP8 with dynamic 1x128 activation scales. This is lossy:
 Qwen's own FP8 checkpoint keeps these layers in BF16. Qualify output quality
