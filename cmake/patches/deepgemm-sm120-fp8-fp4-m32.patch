@@ -48,10 +48,10 @@ index cc7f61d..9ca6db8 100644
          else {
              if (is_small_n)
 diff --git a/deep_gemm/_C.py b/deep_gemm/_C.py
-index 86dbcdc..e2dc31c 100644
+index bd298e9..3936840 100644
 --- a/deep_gemm/_C.py
 +++ b/deep_gemm/_C.py
-@@ -58,6 +58,7 @@ set_num_sms = _torch_ops.set_num_sms
+@@ -60,6 +60,7 @@ set_num_sms = _torch_ops.set_num_sms
  get_num_sms = _torch_ops.get_num_sms
  set_tc_util = _torch_ops.set_tc_util
  get_tc_util = _torch_ops.get_tc_util
@@ -59,8 +59,8 @@ index 86dbcdc..e2dc31c 100644
  set_pdl = _torch_ops.set_pdl
  get_pdl = _torch_ops.get_pdl
  set_ignore_compile_dims = _torch_ops.set_ignore_compile_dims
-@@ -737,6 +738,7 @@ _PUBLIC_API = [
-     'epilogue', 'locality_domain',
+@@ -1177,6 +1178,7 @@ _PUBLIC_API = [
+     'epilogue', 'locality_domain', 'experimental',
      'set_num_sms', 'get_num_sms',
      'set_tc_util', 'get_tc_util',
 +    'supports_sm120_grouped_fp8_fp4_m32',
@@ -68,7 +68,7 @@ index 86dbcdc..e2dc31c 100644
      'use_deterministic_algorithms',
      'set_ignore_compile_dims',
 diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
-index d2dace0..6659f89 100644
+index a6ab404..35af796 100644
 --- a/deep_gemm/__init__.py
 +++ b/deep_gemm/__init__.py
 @@ -20,6 +20,7 @@ from ._C import (
