@@ -236,6 +236,8 @@ def test_qsa_fused_prepare_matches_unfused(
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
+    # The tiled MRoPE case includes a cancellation-sensitive query pair.
+    torch.manual_seed(20261211)
     device = "cuda"
     rope_params = {
         "partial_rotary_factor": 0.25,
@@ -450,10 +452,8 @@ def test_qsa_fused_prepare_matches_unfused(
         qsa_store_cache_rows(rope_positions, raw_slots, position_rows)
 
     if indexer_dtype == torch.float8_e4m3fn:
-        # Both paths round the same ~bf16 intermediates to e4m3. Bitwise
-        # equality (the dsv4 indexer test's bar) does not hold here: the 1D
-        # reference rope (forward_cuda) differs from _norm_rope by up to 1
-        # bf16 ulp, and even the MRoPE pair flips a code occasionally.
+        # Different RMSNorm reductions can round a value across an E4M3
+        # boundary even when both rotations use FP32.
         unfused_query = unfused_query.to(indexer_dtype)
         assert_fp8_within_one_ulp(fused_query, unfused_query)
     else:

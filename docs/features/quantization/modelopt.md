@@ -253,6 +253,11 @@ move run in the model's post-load hook, after every checkpoint shard is
 loaded, so they also apply to checkpoints such as Qwen's FP8 one whose shard
 order loads the language model in several `load_weights` calls.
 
+On NVIDIA, QSA rotates the normalized indexer queries and compressed keys
+in FP32 before storing them at the configured precision. This avoids rounding
+individual products before subtraction. Near the selection cutoff, corrected
+scores can change which blocks are used.
+
 The following kernel options also default off:
 
 - `qwen4_exp_sm120_bf16_gemm` selects measured small-row BF16 projection
