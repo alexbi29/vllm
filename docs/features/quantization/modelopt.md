@@ -280,6 +280,12 @@ The following kernel options also default off:
   on Qwen4 (SM120, TP1). This option works independently of stable
   Marlin packing. It preserves the selected set and padding. Ties at
   the selection cutoff can still change which blocks are selected.
+- `qwen4_exp_sm120_qsa_bf16_query` retains BF16 queries with an FP8 KV cache
+  for Qwen4-35B-A3B on SM120 at TP1. It avoids rounding the query to E4M3
+  before attention. The dot product uses FP16 inputs and accumulates in FP32.
+  The query buffer uses two bytes per element instead of one. The stored keys,
+  values, scales and indexer precision are unchanged. This option defaults off.
+  Check prefill latency before enabling it.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
   prefills with two local KV heads and at least 2048 rows (TP1 for
   Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no

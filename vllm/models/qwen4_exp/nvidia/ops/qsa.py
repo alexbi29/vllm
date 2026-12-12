@@ -160,6 +160,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
     if query.dtype == tl.uint8:
         query = _maybe_dequant(query)
+    elif query.dtype == tl.bfloat16 and k_cache_ptr.dtype.element_ty == tl.float8e4nv:
+        # Cast normalized Q once so each tile can widen E4M3 K directly to
+        # FP16. FP16 retains the BF16 significand at normal Q magnitudes.
+        query = query.to(tl.float16)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -660,6 +664,7 @@ def _select_config(
     num_columns: int,
     is_fp8: bool = False,
     group_size: int | None = None,
+    bf16_query: bool = False,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -681,6 +686,7 @@ def _select_config(
             and use_prefill_config
             and not is_fp8
         )
+        mixed_qsa = is_fp8 and bf16_query and (num_kv_heads, group_size) == (2, 8)
         # One-split BF16 prefills, measured per query-group size: 12 query
         # heads per KV head (Qwen3.8-Flash-Next) take 4 warps; 8 (Qwen4-35B-A3B,
         # 16/2 heads at TP1 and 8/1 at TP2) take 1 warp, 16-18% faster than
@@ -697,6 +703,11 @@ def _select_config(
             BLOCK_N, target_splits, num_warps = 32, 1, 1
         elif sm120_prefill and num_kv_heads == 2 and num_rows >= 2048:
             BLOCK_N, target_splits, num_warps = 32, 1, 4
+        # Mixed-precision MTP3 verification and full prefill chunks.
+        elif mixed_qsa and num_rows == 64 and not use_prefill_config:
+            BLOCK_N, target_splits, num_warps = 32, 4, 1
+        elif mixed_qsa and num_rows == 4096 and use_prefill_config:
+            BLOCK_N, target_splits, num_warps = 32, 1, 1
         else:
             BLOCK_N, target_splits, num_warps = _select_sm120_config(
                 base_programs, use_prefill_config, is_fp8
@@ -767,10 +778,10 @@ def qsa_sparse_paged_attention(
     compressed block IDs (-1 padded, valid entries first) and `positions`
     holds each row's query position; the kernels attend those blocks' tokens
     plus the open group's causal tail (see qsa_indexer.qsa_selected_tokens).
-    Blackwell FP8 logical-index batches use the kernel in qsa_fp8. With
-    `valid_counts` (e.g. HiSparse), `indices` instead holds
-    `[rows, selection_width]` resolved physical rows of the supplied cache
-    view, which split-K reads without the block table.
+    Native FP8 caches accept BF16 or FP8 Q. SM100 logical-index batches
+    with FP8 Q use the kernel in qsa_fp8. With `valid_counts` (e.g. HiSparse),
+    `indices` holds `[rows, selection_width]` resolved physical rows of the
+    supplied cache view, which split-K reads without the block table.
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -816,7 +827,7 @@ def qsa_sparse_paged_attention(
             output_scale *= 256.0
         else:
             assert k_cache.dtype == torch.float8_e4m3fn
-            assert q.dtype == torch.float8_e4m3fn
+            assert q.dtype in (torch.float8_e4m3fn, torch.bfloat16)
     else:
         assert q.dtype == torch.bfloat16
         softmax_scale = head_dim**-0.5
@@ -841,8 +852,10 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
-        q.shape[0] * k_cache.shape[2], k_cache.dtype
+    if (
+        valid_counts is None
+        and q.dtype == torch.float8_e4m3fn
+        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
     ):
         assert positions is not None
         return qsa_fp8.qsa_sparse_paged_decode(
@@ -915,6 +928,7 @@ def _qsa_sparse_paged_splitk(
         selection_width,
         is_fp8,
         group_size,
+        bf16_query=q.dtype == torch.bfloat16,
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1019,6 +1033,7 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
     physical_indices: bool = False,
+    q_dtype: torch.dtype | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
@@ -1034,7 +1049,13 @@ def warmup_qsa_sparse_paged_attention(
     )
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
-    if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
+    if q_dtype is None or cache_dtype == torch.uint8:
+        q_dtype = cache_dtype
+    if (
+        not physical_indices
+        and q_dtype == torch.float8_e4m3fn
+        and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype)
+    ):
         return qsa_fp8.warmup_qsa_fp8_decode(
             kv_cache,
             block_table,
@@ -1055,6 +1076,7 @@ def warmup_qsa_sparse_paged_attention(
             selection_width,
             is_fp8,
             group_size,
+            bf16_query=q_dtype == torch.bfloat16,
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
@@ -1065,7 +1087,7 @@ def warmup_qsa_sparse_paged_attention(
     num_rows = 16
     num_requests = 16
     q_ptr = TritonWarmupTensor(
-        cache_dtype if is_fp8 else torch.bfloat16,
+        q_dtype,
         shape=(num_rows, num_query_heads, head_dim),
     )
     k_cache_ptr = TritonWarmupTensor(

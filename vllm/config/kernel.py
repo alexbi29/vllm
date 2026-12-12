@@ -363,6 +363,9 @@ class KernelConfig:
     qwen4_exp_sm120_stable_qsa: bool = False
     """Sort the selected Qwen4 sparse attention blocks by logical position."""
 
+    qwen4_exp_sm120_qsa_bf16_query: bool = False
+    """Keep BF16 queries with FP8 K/V in Qwen4-35B QSA on SM120 TP1."""
+
     qwen4_exp_sm120_qsa_prefill: bool = False
     """Use one-split BF16 QSA prefills for two KV heads on SM120."""
 
@@ -586,6 +589,8 @@ class KernelConfig:
             ignored_factors.add("qwen4_exp_sm120_stable_marlin")
         if not self.qwen4_exp_sm120_stable_qsa:
             ignored_factors.add("qwen4_exp_sm120_stable_qsa")
+        if not self.qwen4_exp_sm120_qsa_bf16_query:
+            ignored_factors.add("qwen4_exp_sm120_qsa_bf16_query")
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
         return get_compile_factors(self, ignored_factors)

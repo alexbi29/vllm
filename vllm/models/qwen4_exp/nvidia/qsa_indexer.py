@@ -344,6 +344,7 @@ class QSAIndexer(nn.Module):
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+                main_q_dtype=attn.q_dtype,
             )
         else:
             # Unfused reference path

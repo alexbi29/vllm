@@ -106,6 +106,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         kv_cache,
         block_table_for(owner.layer_name),
         num_query_heads=owner.num_heads,
+        q_dtype=owner.q_dtype,
         block_topk=indexer.block_topk,
         compress_ratio=indexer.compress_ratio,
     )
@@ -118,6 +119,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
             block_table_for(owner.layer_name),
             num_query_heads=owner.num_heads,
+            q_dtype=owner.q_dtype,
             block_topk=indexer.block_topk,
             compress_ratio=indexer.compress_ratio,
             physical_indices=True,

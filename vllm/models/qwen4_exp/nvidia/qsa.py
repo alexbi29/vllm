@@ -680,7 +680,7 @@ class Qwen4ExpQSAImpl(
             torch.uint8,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+                "Qwen4Exp QSA requires the configured Q dtype and BF16 or FP8 K/V"
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -883,12 +883,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
-        self.q_dtype = (
-            torch.float8_e4m3fn
-            if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            else torch.bfloat16
-        )
+        # Queries are transient. Keep their post-RoPE precision independently
+        # of the cache format on the qualified split-K path.
+        self.q_dtype = torch.bfloat16
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3") and not (
+            vllm_config.kernel_config.qwen4_exp_sm120_qsa_bf16_query
+            and current_platform.is_device_capability_family(120)
+            and tp_size == 1
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 256)
+            and model_config.architecture
+            in ("Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP")
+        ):
+            self.q_dtype = torch.float8_e4m3fn
         self.flashinfer_qsa_supported = (
             index_group is None
             and not self.impl.is_nvfp4

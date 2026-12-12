@@ -52,7 +52,7 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
 )
 requires_sm89 = pytest.mark.skipif(
     not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
+    reason="Native E4M3 pointers require SM89+",
 )
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
@@ -1636,9 +1636,45 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 
 
 @requires_qsa_kernels
+@requires_sm89
+def test_qsa_bf16_query_preserves_score_gap_with_fp8_cache() -> None:
+    # Rounding 1 + 1/32 to E4M3 would make the two logits equal.
+    q = torch.ones(2, 16, 256, device="cuda", dtype=torch.bfloat16)
+    q[..., :128] += 1 / 32
+    q[..., 128:] = -1
+    cache = torch.full((1, 16, 2, 512), float("nan"), device="cuda")
+    cache[:, 0, :, :256] = 2
+    cache[:, 0, :, 256:] = 4
+    cache[:, 1] = -cache[:, 0]
+    k, v = cache.to(torch.float8_e4m3fn).split(256, dim=-1)
+    out = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k,
+        v,
+        torch.full((2, 512), -1, device="cuda", dtype=torch.int32),
+        torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+        torch.tensor([0, -1], device="cuda", dtype=torch.int32),
+        False,
+        k_scale=0.5,
+        v_scale=0.25,
+        output_gate=torch.zeros_like(q),
+        positions=torch.tensor([1, -1], device="cuda", dtype=torch.int64),
+        compress_ratio=4,
+    )
+    # Two open-tail tokens with scores +/-0.25 and values +/-1, then gate 0.5.
+    expected = torch.zeros_like(q)
+    expected[0] = 0.5 * math.tanh(0.25)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @create_new_process_for_each_test("spawn")
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
+@pytest.mark.parametrize(
+    ("fp8", "bf16_query"), [(False, True), (True, False), (True, True)]
+)
+def test_qsa_sparse_attention_warmup_covers_different_cache_pools(
+    fp8: bool, bf16_query: bool
+) -> None:
     """Host and resident pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
@@ -1650,7 +1686,8 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     gate = torch.randn_like(q)
     cache = torch.randn(17, 16, 2, 128, device="cuda", dtype=torch.bfloat16)
     if fp8:
-        q = q.to(torch.float8_e4m3fn)
+        if not bf16_query:
+            q = q.to(torch.float8_e4m3fn)
         cache_fp8 = cache.to(torch.float8_e4m3fn)
         warmup_cache = cache_fp8.view(torch.uint8).transpose(1, 2)
         k_cache, v_cache = cache_fp8.split(64, dim=-1)
@@ -1684,6 +1721,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     qsa_ops.warmup_qsa_sparse_paged_attention(
         warmup_cache,
         block_table,
+        q_dtype=q.dtype,
         num_query_heads=24,
         block_topk=8,
         compress_ratio=4,
@@ -3105,6 +3143,21 @@ def test_group8_prefill_takes_one_split_one_warp(sm120_host, kv_heads, rows, exp
         _sm120_qsa_config(True, rows, kv_heads, True, SM120_CONFIG_WIDTH, False, 8)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "prefill", "expected", "fp8_default"),
+    [
+        (64, False, (32, 1, 4), (32, 4, 4)),
+        (4096, True, (32, 1, 1), (32, 1, 2)),
+    ],
+)
+def test_group8_mixed_query_launch_plan(
+    sm120_host, rows, prefill, expected, fp8_default
+):
+    args = (rows, 2, prefill, SM120_CONFIG_WIDTH, True, 8)
+    assert _sm120_qsa_config(True, *args, bf16_query=True) == expected
+    assert _sm120_qsa_config(True, *args) == fp8_default
 
 
 def test_group8_short_tp2_chunks_keep_the_default_table(sm120_host):
