@@ -10,7 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import (
+    KernelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -47,7 +52,7 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
 )
 requires_sm89 = pytest.mark.skipif(
     not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
+    reason="Native E4M3 pointers require SM89+",
 )
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
@@ -1631,9 +1636,45 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 
 
 @requires_qsa_kernels
+@requires_sm89
+def test_qsa_bf16_query_preserves_score_gap_with_fp8_cache() -> None:
+    # Rounding 1 + 1/32 to E4M3 would make the two logits equal.
+    q = torch.ones(2, 16, 256, device="cuda", dtype=torch.bfloat16)
+    q[..., :128] += 1 / 32
+    q[..., 128:] = -1
+    cache = torch.full((1, 16, 2, 512), float("nan"), device="cuda")
+    cache[:, 0, :, :256] = 2
+    cache[:, 0, :, 256:] = 4
+    cache[:, 1] = -cache[:, 0]
+    k, v = cache.to(torch.float8_e4m3fn).split(256, dim=-1)
+    out = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k,
+        v,
+        torch.full((2, 512), -1, device="cuda", dtype=torch.int32),
+        torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+        torch.tensor([0, -1], device="cuda", dtype=torch.int32),
+        False,
+        k_scale=0.5,
+        v_scale=0.25,
+        output_gate=torch.zeros_like(q),
+        positions=torch.tensor([1, -1], device="cuda", dtype=torch.int64),
+        compress_ratio=4,
+    )
+    # Two open-tail tokens with scores +/-0.25 and values +/-1, then gate 0.5.
+    expected = torch.zeros_like(q)
+    expected[0] = 0.5 * math.tanh(0.25)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
 @create_new_process_for_each_test("spawn")
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
+@pytest.mark.parametrize(
+    ("fp8", "bf16_query"), [(False, True), (True, False), (True, True)]
+)
+def test_qsa_sparse_attention_warmup_covers_different_cache_pools(
+    fp8: bool, bf16_query: bool
+) -> None:
     """Host and resident pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
@@ -1645,7 +1686,8 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     gate = torch.randn_like(q)
     cache = torch.randn(17, 16, 2, 128, device="cuda", dtype=torch.bfloat16)
     if fp8:
-        q = q.to(torch.float8_e4m3fn)
+        if not bf16_query:
+            q = q.to(torch.float8_e4m3fn)
         cache_fp8 = cache.to(torch.float8_e4m3fn)
         warmup_cache = cache_fp8.view(torch.uint8).transpose(1, 2)
         k_cache, v_cache = cache_fp8.split(64, dim=-1)
@@ -1679,6 +1721,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     qsa_ops.warmup_qsa_sparse_paged_attention(
         warmup_cache,
         block_table,
+        q_dtype=q.dtype,
         num_query_heads=24,
         block_topk=8,
         compress_ratio=4,
@@ -1816,6 +1859,51 @@ def test_qsa_decode_selection_correctness(
         return
 
     torch.testing.assert_close(actual.sort().values, expected.sort().values)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("prefill", [False, True])
+def test_qsa_zero_cutoff_prefers_low_ids_without_displacing_positive_scores(prefill):
+    # ID 512 has a tiny positive score. The rest tie after the ReLU.
+    visible = torch.tensor([511, 512, 513, 1024], dtype=torch.int32, device="cuda")
+    q = torch.ones(4, 4, 128, dtype=torch.bfloat16, device="cuda")
+    keys = torch.zeros(16, 64, 1, 128, dtype=q.dtype, device="cuda")
+    keys[8, 0, 0, 0] = 2**-20
+    table = torch.arange(16, dtype=torch.int32, device="cuda").repeat(4, 1)
+    out = torch.empty(4, 512, dtype=torch.int32, device="cuda")
+    if prefill:
+        starts = torch.arange(5, dtype=torch.int32, device="cuda")
+        qsa_indexer_ops.qsa_select_paged_prefill(
+            q,
+            keys,
+            table,
+            starts,
+            visible,
+            2048,
+            4,
+            1,
+            out,
+            4096,
+            "persistent",
+            stable_zero_ties=True,
+        )
+    else:
+        qsa_indexer_ops.qsa_select_paged_decode(
+            q,
+            keys,
+            table,
+            visible,
+            2048,
+            4,
+            1,
+            out,
+            "persistent",
+            stable_zero_ties=True,
+        )
+    expected = torch.arange(512, dtype=torch.int32, device="cuda").repeat(4, 1)
+    expected[0, -1] = -1
+    expected[2:, -1] = 512
+    torch.testing.assert_close(out.sort().values, expected.sort().values)
 
 
 @requires_qsa_kernels
@@ -1967,31 +2055,55 @@ def test_qsa_block_expansion_correctness() -> None:
         "use_prefill_config",
         "num_requests",
         "kv",
+        "sm120_prefill_tuned",
     ),
     [
         # Production page sizes from hybrid-cache block alignment: 784/800
         # at TP4 and 1568/1600 at TP1/TP2 (no-MTP / MTP num_spec=3). Head
         # splits are per-rank TP1/TP2/TP4; the largest batch runs both
         # use_prefill_config variants.
-        pytest.param(1, 24, 2, 1600, True, 2, "bf16", id="tp1_r1"),
-        pytest.param(16, 12, 1, 1600, True, 3, "bf16", id="tp2_r16"),
-        pytest.param(32, 6, 1, 800, True, 5, "bf16", id="tp4_r32"),
-        pytest.param(128, 24, 2, 1568, True, 7, "bf16", id="tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, "bf16", id="tp4_r257"),
-        pytest.param(513, 6, 1, 784, True, 17, "bf16", id="tp4_r513"),
-        pytest.param(700, 6, 1, 800, True, 23, "bf16", id="tp4_r700"),
-        pytest.param(1024, 24, 2, 1600, True, 33, "bf16", id="tp1_r1024"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "bf16", id="tp1_r2048_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "bf16", id="tp1_r2048_uniform"),
+        pytest.param(1, 24, 2, 1600, True, 2, "bf16", False, id="tp1_r1"),
+        pytest.param(16, 12, 1, 1600, True, 3, "bf16", False, id="tp2_r16"),
+        pytest.param(32, 6, 1, 800, True, 5, "bf16", False, id="tp4_r32"),
+        pytest.param(128, 24, 2, 1568, True, 7, "bf16", False, id="tp1_r128"),
+        pytest.param(257, 6, 1, 800, True, 13, "bf16", False, id="tp4_r257"),
+        pytest.param(513, 6, 1, 784, True, 17, "bf16", False, id="tp4_r513"),
+        pytest.param(700, 6, 1, 800, True, 23, "bf16", False, id="tp4_r700"),
+        pytest.param(1024, 24, 2, 1600, True, 33, "bf16", False, id="tp1_r1024"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "bf16", False, id="tp1_r2048_prefill"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "bf16", False, id="tp1_r2048_uniform"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "bf16", True, id="sm120_one_split_stock_page"
+        ),
+        pytest.param(
+            2048, 24, 2, 1728, True, 63, "bf16", True, id="sm120_one_split_replay_page"
+        ),
+        # Qwen4-35B-A3B (8 query heads per KV head): TP1 16/2 heads, TP2 8/1.
+        pytest.param(
+            2048, 16, 2, 1088, True, 63, "bf16", True, id="sm120_group8_tp1_r2048"
+        ),
+        pytest.param(
+            4096, 8, 1, 1088, True, 63, "bf16", True, id="sm120_group8_tp2_r4096"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
-        pytest.param(1, 24, 2, 1600, True, 2, "fp8", id="tp1_r1_fp8"),
-        pytest.param(128, 24, 2, 1568, True, 7, "fp8", id="tp1_r128_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="tp1_r2048_prefill_fp8"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "fp8", id="tp1_r2048_uniform_fp8"),
+        pytest.param(1, 24, 2, 1600, True, 2, "fp8", False, id="tp1_r1_fp8"),
+        pytest.param(128, 24, 2, 1568, True, 7, "fp8", False, id="tp1_r128_fp8"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, "fp8", False, id="tp1_r2048_prefill_fp8"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, "fp8", False, id="tp1_r2048_uniform_fp8"
+        ),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
-        pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="tp4_r32_fp8_hard"),
-        pytest.param(128, 24, 2, 1568, True, 7, "fp8_hard", id="tp1_r128_fp8_hard"),
+        pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", False, id="tp4_r32_fp8_hard"),
+        pytest.param(
+            128, 24, 2, 1568, True, 7, "fp8_hard", False, id="tp1_r128_fp8_hard"
+        ),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -2002,6 +2114,7 @@ def test_qsa_sparse_paged_attention_correctness(
     use_prefill_config: bool,
     num_requests: int,
     kv: str,
+    sm120_prefill_tuned: bool,
 ) -> None:
     """QSA sparse paged attention matches the dense reference.
 
@@ -2100,24 +2213,42 @@ def test_qsa_sparse_paged_attention_correctness(
     else:
         k_scale, v_scale = 1.0, 1.0
 
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+
     actual = torch.full(q.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
-    # Poisoned out buffer: the assert below fails if any actual row is left
-    # unwritten, which is what lets the caller skip zero-filling it.
-    qsa_ops.qsa_sparse_paged_attention(
-        q,
-        k_cache,
-        v_cache,
-        block_indices,
-        block_table,
-        token_to_req,
-        use_prefill_config=use_prefill_config,
-        out=actual,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        output_gate=output_gate,
-        positions=query_positions,
-        compress_ratio=indexer_compress_ratio,
-    )
+    with set_current_vllm_config(
+        VllmConfig(
+            kernel_config=KernelConfig(qwen4_exp_sm120_qsa_prefill=sm120_prefill_tuned)
+        )
+    ):
+        if sm120_prefill_tuned and current_platform.get_device_capability() == (12, 0):
+            assert (
+                qsa_ops._select_config(
+                    num_rows,
+                    num_kv_heads,
+                    True,
+                    selection_width,
+                    group_size=num_query_heads // num_kv_heads,
+                )[3]
+                == 1
+            )
+        # Poisoned out buffer: the assert below fails if any actual row is left
+        # unwritten, which is what lets the caller skip zero-filling it.
+        qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            block_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config=use_prefill_config,
+            out=actual,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            output_gate=output_gate,
+            positions=query_positions,
+            compress_ratio=indexer_compress_ratio,
+        )
     expected = _qsa_sparse_paged_attention_reference(
         q,
         k_cache,
@@ -3022,3 +3153,90 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+# SM120 split-K config selection (host-only; no GPU needed).
+SM120_CONFIG_WIDTH = 2052  # 512 blocks of 4 plus the open group's tail
+
+
+@pytest.fixture
+def sm120_host(monkeypatch):
+    monkeypatch.setattr(qsa_ops, "_is_sm120", lambda: True)
+
+
+def _sm120_qsa_config(prefill_option, *args, **kwargs):
+    with set_current_vllm_config(
+        VllmConfig(
+            kernel_config=KernelConfig(qwen4_exp_sm120_qsa_prefill=prefill_option)
+        )
+    ):
+        block_n, num_warps, _, num_splits = qsa_ops._select_config(*args, **kwargs)
+    return block_n, num_warps, num_splits
+
+
+@pytest.mark.parametrize(
+    ("kv_heads", "rows", "expected"),
+    [
+        # Qwen4-35B-A3B, 8 query heads per KV head: one split, one warp.
+        (2, 2048, (32, 1, 1)),
+        (2, 4096, (32, 1, 1)),
+        (1, 4096, (32, 1, 1)),
+    ],
+)
+def test_group8_prefill_takes_one_split_one_warp(sm120_host, kv_heads, rows, expected):
+    assert (
+        _sm120_qsa_config(True, rows, kv_heads, True, SM120_CONFIG_WIDTH, False, 8)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "prefill", "expected", "fp8_default"),
+    [
+        (64, False, (32, 1, 4), (32, 4, 4)),
+        (4096, True, (32, 1, 1), (32, 1, 2)),
+    ],
+)
+def test_group8_mixed_query_launch_plan(
+    sm120_host, rows, prefill, expected, fp8_default
+):
+    args = (rows, 2, prefill, SM120_CONFIG_WIDTH, True, 8)
+    assert _sm120_qsa_config(True, *args, bf16_query=True) == expected
+    assert _sm120_qsa_config(True, *args) == fp8_default
+
+
+def test_group8_short_tp2_chunks_keep_the_default_table(sm120_host):
+    default = _sm120_qsa_config(False, 2048, 1, True, SM120_CONFIG_WIDTH, False, 8)
+    assert (
+        _sm120_qsa_config(True, 2048, 1, True, SM120_CONFIG_WIDTH, False, 8) == default
+    )
+
+
+def test_flash_next_group12_keeps_its_four_warp_plan(sm120_host):
+    assert _sm120_qsa_config(True, 4096, 2, True, SM120_CONFIG_WIDTH, False, 12) == (
+        32,
+        4,
+        1,
+    )
+    # Callers that do not pass a group size keep the original rule.
+    assert _sm120_qsa_config(True, 4096, 2, True, SM120_CONFIG_WIDTH, False) == (
+        32,
+        4,
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefill_option", "use_prefill_config", "is_fp8"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+def test_option_off_decode_and_fp8_keep_the_default_table(
+    sm120_host, prefill_option, use_prefill_config, is_fp8
+):
+    tuned = _sm120_qsa_config(
+        prefill_option, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
+    )
+    default = _sm120_qsa_config(
+        False, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
+    )
+    assert tuned == default

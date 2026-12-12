@@ -67,6 +67,9 @@ def is_valid_flashinfer_cutlass_fused_moe(
 
 
 class FlashInferExperts(mk.FusedMoEExpertsModular):
+    # Offline SM120 tactic pairs by row count (qwen4_exp_sm120_moe_tactics).
+    _moe_tactics: dict[int, tuple[int, int]] | None = None
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -103,6 +106,17 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         if self.quant_config.use_nvfp4_w4a4:
             layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
             layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
+        from vllm.model_executor.layers.quantization.utils.nvfp4_resident import (
+            prepare_resident_nvfp4_scales,
+            prepare_sm120_moe_tactics,
+        )
+
+        self._nvfp4_resident = prepare_resident_nvfp4_scales(self, layer)
+        self._moe_tactics = (
+            self._nvfp4_resident.moe_tactics
+            if self._nvfp4_resident is not None
+            else prepare_sm120_moe_tactics(self, layer)
+        )
 
     def __init__(
         self,
@@ -121,6 +135,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             " float16 quantization are currently supported."
         )
         self.device = moe_config.device
+        self._nvfp4_resident = None
+        self._moe_tactics = None
         self.num_experts = moe_config.num_local_experts
         self.ep_rank = moe_config.moe_parallel_config.ep_rank
         self.ep_size = moe_config.moe_parallel_config.ep_size
@@ -297,6 +313,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool | None,
     ):
+        if self._nvfp4_resident is not None:
+            self._nvfp4_resident.decode(topk_ids)
         quant_scales = None
         fc1_expert_weights = None
         fc2_expert_weights = None
@@ -399,6 +417,13 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             fc1_expert_weights = w1
             fc2_expert_weights = w2
 
+        finalize_kwargs: dict[str, bool | list[int]] = {}
+        if activation == MoEActivation.SILU and self._moe_tactics is not None:
+            # The tuned GEMM2 tiles must retain deterministic FP32 reduction.
+            finalize_kwargs["use_fused_finalize"] = False
+            profile = self._moe_tactics.get(hidden_states.shape[0])
+            if profile is not None:
+                finalize_kwargs["profile_ids"] = list(profile)
         _ = flashinfer_cutlass_fused_moe(
             input=hidden_states,
             token_selected_experts=topk_ids.to(torch.int),
@@ -423,6 +448,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             use_deepseek_fp8_block_scale=self.use_deepseek_fp8_block_scale,
             use_mxfp8_act_scaling=use_mxfp8_act_scaling,
             use_w4_group_scaling=use_w4_group_scaling,
+            **finalize_kwargs,
         )
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:

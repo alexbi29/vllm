@@ -103,8 +103,7 @@ def _make_main_inputs(
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
-    """Compare with standalone QK norm/RoPE and the matching cache writer; with
-    an FP8 cache, Q is FP8 too, as in the layer."""
+    """Compare with standalone QK norm/RoPE and the matching cache writer."""
     from vllm._custom_ops import reshape_and_cache_flash
     from vllm.model_executor.layers.fused_qk_norm_rope import (
         fused_qk_rmsnorm_rope_gate,
@@ -154,7 +153,10 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
         torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
         torch.testing.assert_close(kv_cache, cache, rtol=0, atol=0)
     elif fp8_cache:
-        assert_fp8_within_one_ulp(q_out.flatten(1), q.to(torch.float8_e4m3fn))
+        if main.get("main_q_dtype") == torch.bfloat16:
+            torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
+        else:
+            assert_fp8_within_one_ulp(q_out.flatten(1), q.to(torch.float8_e4m3fn))
         assert_fp8_within_one_ulp(kv_cache, cache.view(torch.float8_e4m3fn))
     else:
         torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
@@ -163,7 +165,16 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    ("indexer_dtype", "bf16_query_fp8_cache"),
+    [
+        (torch.bfloat16, False),
+        (torch.float8_e4m3fn, False),
+        pytest.param(
+            torch.bfloat16, True, id="bf16-query-fp8-cache", marks=requires_sm89
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
@@ -211,6 +222,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 )
 def test_qsa_fused_prepare_matches_unfused(
     indexer_dtype,
+    bf16_query_fp8_cache,
     mrope,
     is_2d_positions,
     cache_rope_positions,
@@ -224,6 +236,8 @@ def test_qsa_fused_prepare_matches_unfused(
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
+    # The tiled MRoPE case includes a cancellation-sensitive query pair.
+    torch.manual_seed(20261211)
     device = "cuda"
     rope_params = {
         "partial_rotary_factor": 0.25,
@@ -373,10 +387,10 @@ def test_qsa_fused_prepare_matches_unfused(
     k_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
 
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
-    # The main-attention cache follows the recipe's pairing with the indexer.
-    main = _make_main_inputs(
-        num_tokens, indexer_dtype == torch.float8_e4m3fn, nvfp4_cache
-    )
+    fp8_cache = indexer_dtype == torch.float8_e4m3fn or bf16_query_fp8_cache
+    main = _make_main_inputs(num_tokens, fp8_cache, nvfp4_cache)
+    if bf16_query_fp8_cache:
+        main["main_q_dtype"] = torch.bfloat16
     main_q_out, main_gate_out = qsa_prepare(
         projected_qk[:, : HQ * D],
         projected_qk[:, HQ * D :],
@@ -438,10 +452,8 @@ def test_qsa_fused_prepare_matches_unfused(
         qsa_store_cache_rows(rope_positions, raw_slots, position_rows)
 
     if indexer_dtype == torch.float8_e4m3fn:
-        # Both paths round the same ~bf16 intermediates to e4m3. Bitwise
-        # equality (the dsv4 indexer test's bar) does not hold here: the 1D
-        # reference rope (forward_cuda) differs from _norm_rope by up to 1
-        # bf16 ulp, and even the MRoPE pair flips a code occasionally.
+        # Different RMSNorm reductions can round a value across an E4M3
+        # boundary even when both rotations use FP32.
         unfused_query = unfused_query.to(indexer_dtype)
         assert_fp8_within_one_ulp(fused_query, unfused_query)
     else:

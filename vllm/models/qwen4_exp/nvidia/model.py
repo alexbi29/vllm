@@ -98,6 +98,7 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .weight_placement import move_embedding_to_host, quantize_dense_fp8
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -593,6 +594,20 @@ class Qwen4ExpModel(nn.Module):
             self._mtp_hidden_buffer = None
 
     def process_weights_after_loading(self) -> None:
+        # Placement waits for every weight: the parent's AutoWeightsLoader
+        # calls load_weights once per contiguous run of checkpoint names, so a
+        # checkpoint whose shards interleave other modules loads this model in
+        # several calls. Both steps are no-ops on an already placed weight.
+        if envs.VLLM_QWEN4_EXP_EMBED_TOKENS_HOST and not isinstance(
+            self.embed_tokens, PPMissingLayer
+        ):
+            move_embedding_to_host(self.embed_tokens)
+        if envs.VLLM_QWEN4_EXP_FP8_DENSE:
+            quantize_dense_fp8(
+                self,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE,
+                envs.VLLM_QWEN4_EXP_FP8_DENSE_KERNEL,
+            )
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
             return
@@ -796,11 +811,10 @@ class Qwen4ExpModel(nn.Module):
             ignore_unexpected_prefixes=ignore_prefixes,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        loaded = loader.load_weights(
+        return loader.load_weights(
             weights,
             mapper=mapper,
         )
-        return loaded
 
 
 class Qwen4ExpForCausalLM(
@@ -932,15 +946,36 @@ class Qwen4ExpForCausalLM(
         )
 
     @classmethod
+    def _uses_gdn_recoverssm(cls, vllm_config: VllmConfig) -> bool:
+        """One predicate for the replay record's shape AND dtype (they must
+        agree for the MambaSpec)."""
+        num_spec = (
+            vllm_config.speculative_config.num_speculative_tokens
+            if vllm_config.speculative_config
+            else 0
+        )
+        from vllm.model_executor.layers.mamba.recoverssm_utils import uses_recoverssm
+
+        return uses_recoverssm(vllm_config.cache_config, num_spec or 0)
+
+    @classmethod
     def get_gdn_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
-            vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+        cache_config = vllm_config.cache_config
+        use_recoverssm = cls._uses_gdn_recoverssm(vllm_config)
+        dtypes: tuple[torch.dtype, ...] = (
+            MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+                vllm_config.model_config.dtype,
+                cache_config.mamba_cache_dtype,
+                cache_config.mamba_ssm_cache_dtype,
+                # RecoverSSM keeps a replay record instead of ReplaySSM rings.
+                cache_config.use_replayssm and not use_recoverssm,
+            )
         )
+        if use_recoverssm:  # replay record, fp32
+            dtypes = (*dtypes, torch.float32)
+        return dtypes
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(
@@ -955,7 +990,8 @@ class Qwen4ExpForCausalLM(
             else 0
         )
         cache_config = vllm_config.cache_config
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+        use_recoverssm = cls._uses_gdn_recoverssm(vllm_config)
+        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
             hf_config.linear_num_value_heads,
@@ -963,8 +999,20 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if cache_config.use_replayssm and not use_recoverssm
+            else None,
         )
+        if use_recoverssm:  # replay record [HV, spec_query_len, V + K + 1]
+            shapes = (
+                *shapes,
+                (
+                    hf_config.linear_num_value_heads // tp_size,
+                    num_spec + 1,
+                    hf_config.linear_value_head_dim + hf_config.linear_key_head_dim + 1,
+                ),
+            )
+        return shapes
 
     @classmethod
     def get_mamba_state_dtype_from_config(
@@ -1265,10 +1313,11 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
-    def get_mamba_state_shape_from_config(
+    def get_mamba_state_shape_from_config(  # type: ignore[override]
         cls,
         vllm_config: VllmConfig,
     ) -> MambaStateShapes:
+        # GDN RecoverSSM adds a third state (the replay record) to Qwen3.5's two.
         return Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod

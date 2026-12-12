@@ -44,8 +44,9 @@ def apply_qsa_rope(
         tensor, _ = triton_mrope(
             tensor.reshape(num_tokens, -1),
             tensor.new_empty((num_tokens, head_dim)),
-            cos,
-            sin,
+            # MRoPE computes in the table dtype. Match the 1D FP32 rotation.
+            cos.float(),
+            sin.float(),
             rotary_emb.mrope_section,
             head_dim,
             rotary_dim,
@@ -144,6 +145,15 @@ class QSAIndexer(nn.Module):
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA indexer cache.
         self.skip_topk = False
+        self.stable_block_order = (
+            vllm_config.kernel_config.qwen4_exp_sm120_stable_qsa
+            and current_platform.is_device_capability_family(120)
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and self.block_topk == 512
+            and self.compress_ratio == 4
+            and vllm_config.model_config.architecture
+            in ("Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP")
+        )
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
@@ -335,6 +345,7 @@ class QSAIndexer(nn.Module):
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+                main_q_dtype=attn.q_dtype,
             )
         else:
             # Unfused reference path
@@ -426,6 +437,7 @@ class QSAIndexer(nn.Module):
                 decode_query_len,
                 block_indices[decode_slice],
                 self.topk_backend,
+                stable_zero_ties=self.stable_block_order,
             )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
@@ -444,7 +456,16 @@ class QSAIndexer(nn.Module):
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
+                stable_zero_ties=self.stable_block_order,
             )
+        if self.stable_block_order:
+            from vllm.model_executor.layers.sparse_attn_indexer import (
+                canonicalize_sparse_indexer_token_order_,
+            )
+
+            # Fix the split-K accumulation order before expansion and MTP reuse.
+            # Equal positive cutoff scores can still select different block sets.
+            canonicalize_sparse_indexer_token_order_(block_indices, self.block_topk)
         return out, main_outputs
 
 

@@ -78,8 +78,12 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
         tl.permute(tl.reshape(y, (ROWS, 2, HALF)), (0, 2, 1))
     )
     r0, r1 = tl.split(tl.permute(tl.reshape(rotated, (ROWS, 2, QUARTER)), (0, 2, 1)))
-    out0 = r0 * cos - r1 * sin
-    out1 = r1 * cos + r0 * sin
+    # Keep the rounded RMSNorm output, but avoid rounding either product
+    # before cancellation in a rotary pair.
+    r0, r1 = r0.to(tl.float32), r1.to(tl.float32)
+    cos, sin = cos.to(tl.float32), sin.to(tl.float32)
+    out0 = (r0 * cos - r1 * sin).to(y.dtype)
+    out1 = (r1 * cos + r0 * sin).to(y.dtype)
     rotated = tl.reshape(tl.permute(tl.join(out0, out1), (0, 2, 1)), (ROWS, HALF))
     result = tl.reshape(tl.permute(tl.join(rotated, passthrough), (0, 2, 1)), (ROWS, D))
     return tl.reshape(result, (TILE_T, TILE_H, D))
@@ -563,19 +567,21 @@ def qsa_prepare(
     main_k_scale: float,
     main_v_scale: float,
     main_nvfp4: bool = False,
+    main_q_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
-    NVFP4) and gate.
+    and returns its Q and gate. Q defaults to the cache dtype except for
+    NVFP4, which uses BF16. An FP8 cache can also retain BF16 queries.
     """
     num_tokens = q.shape[0]
     main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
+    if main_q_dtype is None:
+        main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
     if num_tokens == 0:
         return main_q_out, main_gate_out
