@@ -133,6 +133,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         kv_cache,
         block_table_for(owner.layer_name),
         num_query_heads=owner.num_heads,
+        q_dtype=owner.q_dtype,
         block_topk=indexer.block_topk,
         compress_ratio=indexer.compress_ratio,
     )
@@ -144,6 +145,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
             *hisparse_decode_paged_cache(owner),
             num_query_heads=owner.num_heads,
+            q_dtype=owner.q_dtype,
             block_topk=indexer.block_topk,
             compress_ratio=indexer.compress_ratio,
         )
