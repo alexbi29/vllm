@@ -357,6 +357,9 @@ class KernelConfig:
     deterministic FP32 reduction. Measured for Qwen3.8-Flash-Next and
     Qwen4-35B-A3B experts at TP1 and TP2."""
 
+    qwen4_exp_sm120_stable_marlin: bool = False
+    """Use stable per-expert token order for Qwen4-35B Marlin MoE on SM120 TP1."""
+
     qwen4_exp_sm120_qsa_prefill: bool = False
     """Use one-split BF16 QSA prefills for two KV heads on SM120."""
 
@@ -576,6 +579,8 @@ class KernelConfig:
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
         }
+        if not self.qwen4_exp_sm120_stable_marlin:
+            ignored_factors.add("qwen4_exp_sm120_stable_marlin")
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
         return get_compile_factors(self, ignored_factors)

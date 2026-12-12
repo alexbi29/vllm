@@ -1355,6 +1355,38 @@ def test_wna16_triton_launcher_td_gate(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("rows", [1, 4, 8, 9, 17, 31, 32, 33, 64, 112, 127, 128])
+def test_stable_marlin_align_graph_replay(rows):
+    """Expert order and padding must survive replay with different routes."""
+    from tests.kernels.moe.test_moe_align_block_size import torch_moe_align_block_size
+    from vllm.model_executor.layers.fused_moe.experts.marlin_stable import (
+        stable_marlin_align,
+    )
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        ids = torch.zeros((rows, 8), dtype=torch.int32, device="cuda")
+        stable_marlin_align(ids, 8, 256)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = stable_marlin_align(ids, 8, 256)
+
+        routes = torch.arange(rows * 8, dtype=torch.int32, device="cpu").view(-1, 8)
+        # Reuse the same experts across blocks, then invalidate routes and
+        # shrink the active buffer to zero before reusing it at full width.
+        hot = routes % 8
+        partial = routes % 13
+        partial[::3, 0] = -1
+        partial[1::3, 1] = 256
+        for layout in (hot, partial, torch.full_like(hot, -1), routes % 256):
+            ids.copy_(layout)
+            graph.replay()
+            expected = torch_moe_align_block_size(layout, 8, 256)
+            for actual, golden in zip(result, expected, strict=True):
+                torch.testing.assert_close(actual.cpu(), golden, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("canonicalize", [False, True])
 def test_fused_marlin_moe_token_order_canonicalization_is_opt_in(
     monkeypatch, canonicalize

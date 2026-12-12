@@ -269,6 +269,12 @@ The following kernel options also default off:
   and response length between identical requests. At TP2 the selected pairs
   reduce full-wrapper MoE time by 7-43% versus default dispatch on SM120 at
   450 W and match its output exactly on the screened inputs.
+- `qwen4_exp_sm120_stable_marlin` orders routed tokens within each Marlin
+  expert on Qwen4-35B-A3B (SM120, TP1, EP1, LoRA disabled). It keeps
+  expert selection and weights intact. Up to 128 rows use a fused packing
+  kernel for contiguous top-8 routes. Larger batches sort after alignment,
+  which adds work during prefill. Enable it to reduce variation from
+  split-K reductions when repeating a request.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
   prefills with two local KV heads and at least 2048 rows (TP1 for
   Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no
