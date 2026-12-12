@@ -25,6 +25,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
+from vllm.model_executor.layers.fused_moe.experts.marlin_stable import (
+    stable_marlin_align,
+)
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
@@ -387,24 +390,33 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids,
-        block_size_m,
-        global_num_experts,
-        expert_map,
-        ignore_invalid_experts=True,
-    )
-
-    # A single-token decode cannot span multiple routed blocks for one expert,
-    # so keep it on the original fast path.
-    if canonicalize_token_order and topk_ids.shape[0] > 1:
-        sorted_token_ids = _canonicalize_marlin_moe_token_order(
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            block_size_m,
-            topk_ids.numel(),
+    if (
+        canonicalize_token_order
+        and expert_map is None
+        and (global_num_experts, topk, K, block_size_m) == (256, 8, 2048, 8)
+        and 0 < topk_ids.shape[0] <= 128
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_contiguous()
+    ):
+        sorted_token_ids, expert_ids, num_tokens_post_padded = stable_marlin_align(
+            topk_ids, block_size_m, global_num_experts
         )
+    else:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            expert_map,
+            ignore_invalid_experts=True,
+        )
+        if canonicalize_token_order and topk_ids.shape[0] > 1:
+            sorted_token_ids = _canonicalize_marlin_moe_token_order(
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                block_size_m,
+                topk_ids.numel(),
+            )
 
     assert activation is not None
     moe_output = _fused_marlin_moe(
