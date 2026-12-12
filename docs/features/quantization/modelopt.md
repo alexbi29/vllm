@@ -280,11 +280,11 @@ The following kernel options also default off:
   kernel for contiguous top-8 routes. Larger batches sort after alignment,
   which adds work during prefill. Enable it to reduce variation from
   split-K reductions when repeating a request.
-- `qwen4_exp_sm120_stable_qsa` sorts the 512 selected blocks of four
-  tokens by logical position before sparse attention and draft reuse
-  on Qwen4 (SM120, TP1). This option works independently of stable
-  Marlin packing. It preserves the selected set and padding. Ties at
-  the selection cutoff can still change which blocks are selected.
+- `qwen4_exp_sm120_stable_qsa` orders selected logical blocks before
+  attention and draft reuse on Qwen4 (SM120, TP1, 512 groups of four).
+  If the cutoff is zero, lower block IDs win ties. Positive scores keep
+  their ranking and ties among them can still change membership.
+  This option works independently of stable Marlin packing.
 - `qwen4_exp_sm120_qsa_bf16_query` retains BF16 queries with an FP8 KV cache
   for Qwen4-35B-A3B on SM120 at TP1. It avoids rounding the query to E4M3
   before attention. The dot product uses FP16 inputs and accumulates in FP32.

@@ -63,6 +63,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         max_decode_query_len=runner.decode_query_len,
         max_num_reqs=runner.max_num_reqs,
         max_num_batched_tokens=runner.max_num_tokens,
+        stable_zero_ties=indexer.stable_block_order,
     )
     logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
 

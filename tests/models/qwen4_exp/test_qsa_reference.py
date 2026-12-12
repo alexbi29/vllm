@@ -1862,6 +1862,51 @@ def test_qsa_decode_selection_correctness(
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("prefill", [False, True])
+def test_qsa_zero_cutoff_prefers_low_ids_without_displacing_positive_scores(prefill):
+    # ID 512 has a tiny positive score. The rest tie after the ReLU.
+    visible = torch.tensor([511, 512, 513, 1024], dtype=torch.int32, device="cuda")
+    q = torch.ones(4, 4, 128, dtype=torch.bfloat16, device="cuda")
+    keys = torch.zeros(16, 64, 1, 128, dtype=q.dtype, device="cuda")
+    keys[8, 0, 0, 0] = 2**-20
+    table = torch.arange(16, dtype=torch.int32, device="cuda").repeat(4, 1)
+    out = torch.empty(4, 512, dtype=torch.int32, device="cuda")
+    if prefill:
+        starts = torch.arange(5, dtype=torch.int32, device="cuda")
+        qsa_indexer_ops.qsa_select_paged_prefill(
+            q,
+            keys,
+            table,
+            starts,
+            visible,
+            2048,
+            4,
+            1,
+            out,
+            4096,
+            "persistent",
+            stable_zero_ties=True,
+        )
+    else:
+        qsa_indexer_ops.qsa_select_paged_decode(
+            q,
+            keys,
+            table,
+            visible,
+            2048,
+            4,
+            1,
+            out,
+            "persistent",
+            stable_zero_ties=True,
+        )
+    expected = torch.arange(512, dtype=torch.int32, device="cuda").repeat(4, 1)
+    expected[0, -1] = -1
+    expected[2:, -1] = 512
+    torch.testing.assert_close(out.sort().values, expected.sort().values)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("seq_len_slack", [0, 1792])
 @pytest.mark.parametrize("force_chunk", [False, True])

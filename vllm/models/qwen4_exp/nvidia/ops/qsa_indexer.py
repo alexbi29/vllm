@@ -18,6 +18,13 @@ _DECODE_BLOCK_N = 64
 
 
 @triton.jit
+def _rank_zero_ties(scores, columns):
+    # ReLU sums are nonnegative. Rank exact zeros below every positive score
+    # by increasing logical ID, without perturbing small positive margins.
+    return tl.where(scores == 0, -(columns[:, None] + 1).to(tl.float32), scores)
+
+
+@triton.jit
 def _qsa_mqa_paged_uniform_kernel(
     q_ptr,
     k_cache_ptr,
@@ -38,6 +45,7 @@ def _qsa_mqa_paged_uniform_kernel(
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
+    STABLE_ZERO_TIES: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     if launch_pdl:
@@ -105,6 +113,8 @@ def _qsa_mqa_paged_uniform_kernel(
             (BLOCK_N, DECODE_QUERY_LEN_PADDED, NUM_HEADS_PADDED),
         )
         score = tl.sum(scores, axis=2)
+        if STABLE_ZERO_TIES:
+            score = _rank_zero_ties(score, columns)
         tl.store(
             logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
             score,
@@ -145,6 +155,7 @@ def _qsa_mqa_paged_prefill_kernel(
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
     STAGES: tl.constexpr,
+    STABLE_ZERO_TIES: tl.constexpr = False,
 ) -> None:
     num_columns = page_table_width * PAGE_SIZE
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
@@ -220,6 +231,8 @@ def _qsa_mqa_paged_prefill_kernel(
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.reshape(scores, (BLOCK_N, TILE_R, NUM_HEADS_PADDED))
         score = tl.sum(tl.maximum(scores, 0.0), axis=2)
+        if STABLE_ZERO_TIES:
+            score = _rank_zero_ties(score, columns)
         store_mask = (
             valid_rows[None, :]
             & (columns[:, None] < visible[None, :])
@@ -333,6 +346,7 @@ def warmup_qsa_mqa_paged_decode(
     max_decode_query_len: int,
     max_num_reqs: int,
     max_num_batched_tokens: int,
+    stable_zero_ties: bool = False,
 ) -> tuple[tuple[int, int], ...]:
     """Compile every reachable decode specialization without launching it."""
     page_size = k_cache.shape[1]
@@ -386,6 +400,7 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
+            STABLE_ZERO_TIES=stable_zero_ties,
             launch_pdl=use_pdl,
             # tuned on GB300
             num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
@@ -408,6 +423,7 @@ def _prefill_logits(
     logits_width: int,
     query_offset: int,
     num_queries: int,
+    stable_zero_ties: bool = False,
 ) -> torch.Tensor:
     assert query_start_loc.shape == (page_table.shape[0] + 1,)
     assert visible_blocks.shape == (q.shape[0],)
@@ -426,6 +442,9 @@ def _prefill_logits(
         TILE_R, STAGES, num_warps = 32, 2, 8
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
+    if current_platform.is_device_capability_family(120):
+        # The GB300 tile exceeds SM120's shared memory on BF16 QSA prefill.
+        TILE_R, STAGES = 16, 1
     BLOCK_N = 64
     K_TILES = 16
     grid = (
@@ -454,6 +473,7 @@ def _prefill_logits(
         BLOCK_N=BLOCK_N,
         K_TILES=K_TILES,
         STAGES=STAGES,
+        STABLE_ZERO_TIES=stable_zero_ties,
         num_warps=num_warps,
     )
     return logits
@@ -620,6 +640,8 @@ def qsa_select_paged_decode(
     decode_query_len: int,
     block_indices: torch.Tensor,
     topk_backend: str = "auto",
+    *,
+    stable_zero_ties: bool = False,
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
@@ -638,6 +660,7 @@ def qsa_select_paged_decode(
         decode_query_len: Number of query tokens per request.
         block_indices: Compressed-index output buffer.
         topk_backend: One of QSA_TOPK_BACKENDS.
+        stable_zero_ties: Prefer lower logical block IDs among zero scores.
 
     """
     assert token_topk % compress_ratio == 0
@@ -674,6 +697,7 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
+        STABLE_ZERO_TIES=stable_zero_ties,
         launch_pdl=use_pdl,
         # tuned on GB300
         num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
@@ -702,6 +726,8 @@ def qsa_select_paged_prefill(
     block_indices: torch.Tensor,
     max_seq_len: int,
     topk_backend: str = "auto",
+    *,
+    stable_zero_ties: bool = False,
 ) -> None:
     """Score and select compressed prefill blocks in bounded chunks.
 
@@ -719,6 +745,7 @@ def qsa_select_paged_prefill(
         block_indices: Compressed-index output buffer.
         max_seq_len: Longest context length in the batch this step.
         topk_backend: One of QSA_TOPK_BACKENDS.
+        stable_zero_ties: Prefer lower logical block IDs among zero scores.
 
     """
     assert token_topk % compress_ratio == 0
@@ -755,6 +782,7 @@ def qsa_select_paged_prefill(
             logits_width,
             query_offset=query_start,
             num_queries=query_end - query_start,
+            stable_zero_ties=stable_zero_ties,
         )
         _topk(
             logits,

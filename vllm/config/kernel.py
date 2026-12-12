@@ -361,7 +361,7 @@ class KernelConfig:
     """Use stable per-expert token order for Qwen4-35B Marlin MoE on SM120 TP1."""
 
     qwen4_exp_sm120_stable_qsa: bool = False
-    """Sort the selected Qwen4 sparse attention blocks by logical position."""
+    """Break zero-score ties by block ID and sort selected Qwen4 QSA blocks."""
 
     qwen4_exp_sm120_qsa_bf16_query: bool = False
     """Keep BF16 queries with FP8 K/V in Qwen4-35B QSA on SM120 TP1."""

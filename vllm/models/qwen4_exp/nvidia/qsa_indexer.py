@@ -437,6 +437,7 @@ class QSAIndexer(nn.Module):
                 decode_query_len,
                 block_indices[decode_slice],
                 self.topk_backend,
+                stable_zero_ties=self.stable_block_order,
             )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
@@ -455,6 +456,7 @@ class QSAIndexer(nn.Module):
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
+                stable_zero_ties=self.stable_block_order,
             )
         if self.stable_block_order:
             from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -462,7 +464,7 @@ class QSAIndexer(nn.Module):
             )
 
             # Fix the split-K accumulation order before expansion and MTP reuse.
-            # Equal cutoff scores can still select different block sets.
+            # Equal positive cutoff scores can still select different block sets.
             canonicalize_sparse_indexer_token_order_(block_indices, self.block_topk)
         return out, main_outputs
 
