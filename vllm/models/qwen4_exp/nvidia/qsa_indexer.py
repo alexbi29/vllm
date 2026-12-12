@@ -144,6 +144,15 @@ class QSAIndexer(nn.Module):
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA indexer cache.
         self.skip_topk = False
+        self.stable_block_order = (
+            vllm_config.kernel_config.qwen4_exp_sm120_stable_qsa
+            and current_platform.is_device_capability_family(120)
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and self.block_topk == 512
+            and self.compress_ratio == 4
+            and vllm_config.model_config.architecture
+            in ("Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP")
+        )
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
@@ -445,6 +454,14 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
             )
+        if self.stable_block_order:
+            from vllm.model_executor.layers.sparse_attn_indexer import (
+                canonicalize_sparse_indexer_token_order_,
+            )
+
+            # Fix the split-K accumulation order before expansion and MTP reuse.
+            # Equal cutoff scores can still select different block sets.
+            canonicalize_sparse_indexer_token_order_(block_indices, self.block_topk)
         return out, main_outputs
 
 

@@ -275,6 +275,11 @@ The following kernel options also default off:
   kernel for contiguous top-8 routes. Larger batches sort after alignment,
   which adds work during prefill. Enable it to reduce variation from
   split-K reductions when repeating a request.
+- `qwen4_exp_sm120_stable_qsa` sorts the 512 selected blocks of four
+  tokens by logical position before sparse attention and draft reuse
+  on Qwen4 (SM120, TP1). This option works independently of stable
+  Marlin packing. It preserves the selected set and padding. Ties at
+  the selection cutoff can still change which blocks are selected.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
   prefills with two local KV heads and at least 2048 rows (TP1 for
   Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no
