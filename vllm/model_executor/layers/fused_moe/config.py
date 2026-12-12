@@ -1383,6 +1383,8 @@ class FusedMoEConfig:
     # Routes are adjusted between routing and expert execution.
     require_decomposed_backend: bool = False
     shared_expert_prefix: str | None = None
+    # Keep assignments in ascending flat token order within each Marlin expert.
+    canonicalize_marlin_token_order: bool = False
 
     # When True, the MoE skips its final cross-rank all-reduce (and the separate
     # shared-expert reduce), returning the partial per-rank sum. The caller is

@@ -93,6 +93,39 @@ if TYPE_CHECKING:
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 
+@triton.jit
+def _canonicalize_sparse_indexer_token_order_kernel(
+    indices_ptr,
+    row_stride,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_K)
+    values = tl.load(indices_ptr + row * row_stride + offsets, offsets < TOP_K, -1)
+    # Sort logical token positions before they are mapped to physical cache
+    # blocks. Keep the no-token sentinel after all selected positions.
+    values = tl.where(values >= 0, values, 2147483647)
+    values = tl.sort(values, descending=False)
+    values = tl.where(values == 2147483647, -1, values)
+    tl.store(indices_ptr + row * row_stride + offsets, values, offsets < TOP_K)
+
+
+def canonicalize_sparse_indexer_token_order_(indices: torch.Tensor, top_k: int) -> None:
+    """Preserve each selected multiset while fixing sparse-attention order."""
+    assert indices.ndim == 2 and indices.stride(1) == 1
+    assert top_k <= indices.shape[1]
+    if indices.shape[0] == 0:
+        return
+    _canonicalize_sparse_indexer_token_order_kernel[(indices.shape[0],)](
+        indices,
+        indices.stride(0),
+        TOP_K=top_k,
+        BLOCK_K=triton.next_power_of_2(top_k),
+        num_warps=4,
+    )
+
+
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
 
