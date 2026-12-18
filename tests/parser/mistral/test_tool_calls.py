@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import warnings
 from collections.abc import Generator
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +45,7 @@ from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.mistral import MistralParser, mistral_config
 from vllm.parser.parser_manager import ParserManager
+from vllm.renderers.chat_utils.chat_message import _postprocess_messages
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
@@ -1892,6 +1894,40 @@ def test_adjust_request_grammar_factory(
     assert result.structured_outputs is not None
     assert isinstance(result.structured_outputs.grammar, str)
     assert len(result.structured_outputs.grammar) > 0
+
+
+def test_adjust_request_decoded_history_arguments_do_not_warn(
+    mistral_tool_parser: MistralToolParser,
+) -> None:
+    """Rendering decodes tool-call arguments in the request's own messages, so
+    dumping them for the grammar must not log a serializer warning per call."""
+
+    def history_request() -> ChatCompletionRequest:
+        call = {
+            "id": "abcdef123",
+            "type": "function",
+            "function": {
+                "name": "get_current_weather",
+                "arguments": '{"city": "Dallas", "state": "TX"}',
+            },
+        }
+        return _make_request(
+            messages=[
+                {"role": "user", "content": "Weather in Dallas?"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "abcdef123", "content": "98F"},
+            ]
+        )
+
+    expected = mistral_tool_parser.adjust_request(history_request())
+    request = history_request()
+    _postprocess_messages(request.messages)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = mistral_tool_parser.adjust_request(request)
+
+    assert result.structured_outputs is not None
+    assert result.structured_outputs == expected.structured_outputs
 
 
 def test_adjust_request_unsupported_grammar_for_tokenizer(mistral_tokenizer) -> None:

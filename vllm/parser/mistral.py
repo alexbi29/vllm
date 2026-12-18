@@ -444,6 +444,9 @@ class MistralParser(ParserEngine):
                 **request.model_dump(
                     include={"messages", "tools", "tool_choice", "parallel_tool_calls"},
                     exclude_none=True,
+                    # History tool calls hold lists and decoded arguments, which do
+                    # not match the declared types. from_openai validates them.
+                    warnings=False,
                 ),
                 response_format=response_format,
             )
