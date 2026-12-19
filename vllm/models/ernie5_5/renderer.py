@@ -34,7 +34,12 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs import DictPrompt
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
-from vllm.renderers.params import ChatParams, merge_kwargs
+from vllm.renderers.params import (
+    ChatParams,
+    RawChatParams,
+    filter_unset_kwargs,
+    merge_kwargs,
+)
 from vllm.utils.async_utils import make_async
 
 logger = init_logger(__name__)
@@ -124,7 +129,7 @@ class Ernie5_5Renderer(HfRenderer):
 
     def resolve_chat_params(
         self,
-        chat_params: ChatParams,
+        chat_params: RawChatParams,
         *,
         template_config: Any = None,
         template_kwargs: dict[str, Any] | None = None,
@@ -139,7 +144,7 @@ class Ernie5_5Renderer(HfRenderer):
         request sets explicitly is kept; otherwise the startup default (if any)
         applies.
         """
-        user_kwargs = chat_params.chat_template_kwargs or {}
+        user_kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
         resolved = super().resolve_chat_params(
             chat_params,
             template_config=template_config,

@@ -106,7 +106,7 @@ def test_docker_csrc_context_can_configure_native_patch(tmp_path):
         "set(CMAKE_CUDA_COMPILER_VERSION 13.4)\n"
         f'set(Python_EXECUTABLE "{sys.executable}")\n'
         'set(CUDA_ARCHS "12.0f")\n'
-        "function(cuda_archs_loose_intersection result)\n"
+        "function(cuda_archs_for_compiler result)\n"
         '  set(${result} "12.0f" PARENT_SCOPE)\n'
         "endfunction()\n"
         'include("${CMAKE_SOURCE_DIR}/cmake/external_projects/deepgemm.cmake")\n'

@@ -108,5 +108,3 @@ def with_parallel_tool_calls_option(request: Any) -> None:
     options.setdefault("parallel_tool_calls", False)
     kwargs["options"] = options
     request.chat_template_kwargs = kwargs
-
-
