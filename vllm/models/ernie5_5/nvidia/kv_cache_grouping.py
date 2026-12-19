@@ -34,9 +34,6 @@ def _mergeable(a: KVCacheGroup, b: KVCacheGroup) -> bool:
         and a.host_resident == b.host_resident
         and a.enable_kv_transfer == b.enable_kv_transfer
         and a.role == b.role
-        # Pipeline-stage projections would need merging too.
-        and not a.unprojected_specs
-        and not b.unprojected_specs
     )
 
 

@@ -250,7 +250,7 @@ class Ernie5Parser(ParserEngine):
             ),
         )
 
-    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+    def _fix_arg_types(self, args_json: str, func_name: str, streamed: str = "") -> str:
         if not func_name:
             return args_json
         try:
@@ -265,7 +265,9 @@ class Ernie5Parser(ParserEngine):
             if isinstance(value, str):
                 schema = _resolve_refs(properties.get(key), root)
                 args[key] = coerce_param(value, schema)
-        return json.dumps(args, ensure_ascii=False)
+        fixed = json.dumps(args, ensure_ascii=False)
+        # Never rewrite JSON already sent for this call.
+        return fixed if fixed.startswith(streamed) else args_json
 
     @staticmethod
     def _streamable_string_keys(properties: dict) -> set[str] | None:

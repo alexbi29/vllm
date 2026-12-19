@@ -710,6 +710,7 @@ def test_q_only_multi_step_decode_starts_at_draft_step_zero(
 ):
     """Q-only drafting has no draft prefill, so step 0 also runs as a decode."""
     speculator = object.__new__(_QOnlyTestSpeculator)
+    speculator.early_exit = None
     speculator.num_speculative_steps = 4
     speculator.current_draft_step = torch.tensor(7)
     speculator.input_buffers = SimpleNamespace(

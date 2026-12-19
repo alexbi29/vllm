@@ -1266,9 +1266,7 @@ def test_resident_csf_matches_native_moe_across_local_routes(
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
         DeepGemmFP4Experts,
-    )
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        _pack_deepgemm_mxfp4_scales,
+        pack_deepgemm_mxfp4_scales,
     )
     from vllm.model_executor.layers.fused_moe.utils import count_expert_num_tokens
     from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
@@ -1277,7 +1275,7 @@ def test_resident_csf_matches_native_moe_across_local_routes(
     torch.manual_seed(917)
     n, k = 512, 1024
     w1, w2, s1, s2, *_ = make_mxfp4_weights(e, n, k)
-    s1, s2 = _pack_deepgemm_mxfp4_scales(w1, w2, s1, s2)
+    s1, s2 = pack_deepgemm_mxfp4_scales(w1, w2, s1, s2)
     config = VllmConfig()
     config.kernel_config.mxfp4_scale_compression = True
     config.model_config = SimpleNamespace(
