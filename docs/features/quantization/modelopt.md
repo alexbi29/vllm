@@ -231,15 +231,9 @@ Compression adds reconstruction work. Measure GPU KV capacity, decode,
 uncached prefill and energy on the intended workload before enabling it.
 Decode and short-prefill batches select active experts with a GPU histogram;
 large prefills reconstruct all experts without route preparation.
-The independent `--use-replayssm` option enables Qwen GDN/PLE RecoverSSM with
-MTP; it can be evaluated separately or together with resident compression.
-Rebuild the native extension to use fused CUDA RecoverSSM verification for
-pure speculative-decode batches: recurrence, gated RMSNorm and the output gate
-run together. A native library without the replay operator falls back to
-Triton. `VLLM_GDN_DECODE_KERNEL=triton` explicitly selects Triton verification.
-Evaluate output quality as well as speed when changing this kernel path.
-Compatible GDN KV groups commit together after sampling; groups with
-incompatible state layouts retain individual commits.
+The independent `--use-replayssm` option replays GDN and PLE drafts from a
+per-request history with MTP; it can be evaluated separately or together with
+resident compression.
 
 Async scheduling is supported: forwards stay ordered on one stream, so the
 shared scale buffers are never reused while a layer still reads them.
