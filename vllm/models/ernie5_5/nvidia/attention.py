@@ -65,6 +65,7 @@ from vllm.transformers_utils.configs.ernie5_5 import Ernie5_5Config
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
+    get_num_sms,
     get_paged_mqa_logits_metadata,
     get_tma_aligned_size,
     has_deep_gemm,
@@ -783,7 +784,7 @@ class Ernie5_5IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 schedule = get_paged_mqa_logits_metadata(
                     windowed,
                     self.kv_cache_spec.num_states,
-                    self.num_sms,
+                    get_num_sms(),
                     indices=metadata.decode.indices,
                 )
                 schedule_metadata = self.scheduler_metadata_buffer[: schedule.shape[0]]
