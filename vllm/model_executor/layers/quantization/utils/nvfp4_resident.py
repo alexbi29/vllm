@@ -94,7 +94,13 @@ _SM120_MOE_TACTICS_TP_SIZES = (1, 2)
 # FlashInfer's SM120 candidate tile list, so a release is added only after that
 # list is checked unchanged and every pair is re-timed against default dispatch
 # with identical output (0.7.6.post1: both tables, all rows).
-_SM120_MOE_TACTICS_FLASHINFER = ("0.7.2", "0.7.2.post1", "0.7.4", "0.7.6.post1")
+_SM120_MOE_TACTICS_FLASHINFER = (
+    "0.7.2",
+    "0.7.2.post1",
+    "0.7.4",
+    "0.7.6.post1",
+    "0.7.7",
+)
 
 
 @cache
