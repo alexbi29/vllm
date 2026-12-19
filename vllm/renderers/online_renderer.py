@@ -12,6 +12,7 @@ from openai_harmony import Message as OpenAIMessage
 from openai_harmony import ToolNamespaceConfig
 
 from vllm.config import ModelConfig
+from vllm.entrypoints.generate.base.protocol import parser_chat_template_kwargs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -311,7 +312,9 @@ class OnlineRenderer:
         return self.parser(
             self.renderer.get_tokenizer(),
             request.tools,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=parser_chat_template_kwargs(
+                request.extract_structured_outputs(), chat_template_kwargs
+            ),
             model_config=self.model_config,
         )
 
