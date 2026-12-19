@@ -199,7 +199,7 @@ def test_glimmer_vision_encoder_rejects_grid_not_divisible_by_merge_size(
     encoder = _tiny_glimmer_encoder(["window_attention"], torch.float32)
     grid_thw = torch.tensor([[1, 6, 5]])
 
-    with pytest.raises(ValueError, match="divisible by the merge size"):
+    with pytest.raises(ValueError, match="must be divisible by merge_size"):
         encoder(_pixel_values(grid_thw, encoder), grid_thw)
 
 

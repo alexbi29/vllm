@@ -27,6 +27,9 @@ from vllm.v1.worker.gpu_worker import Worker
 
 # Not a multiple of the vocab padding, so the head has padded rows.
 VOCAB, HIDDEN = 4000, 512
+# cuBLAS picks its BF16 kernel by output size, so a head that scores fewer rows can
+# round the last bit differently from the full one.
+BF16_ROUNDING = dict(rtol=2e-2, atol=2e-2)
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Marlin needs CUDA"
 )
@@ -355,7 +358,7 @@ def test_token_ranges_head_scores_only_its_ranges(
         ref = logits_processor(head, hidden)
         out = logits_processor(draft_head, hidden)
         assert out.shape == ref.shape == (64, VOCAB)
-        torch.testing.assert_close(out[:, inside], ref[:, inside], rtol=0, atol=0)
+        torch.testing.assert_close(out[:, inside], ref[:, inside], **BF16_ROUNDING)
         assert torch.isneginf(out[:, ~inside]).all()
         head.weight.data.copy_(_target_head(seed=1).weight)
 
@@ -493,7 +496,7 @@ def test_token_ranges_follow_the_vocab_shard(
         ref = (hidden @ head.weight.T)[:, inside].float()
         got = out[:, inside].float()
         if quantization is None:
-            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+            torch.testing.assert_close(got, ref, **BF16_ROUNDING)
         else:
             assert ((got - ref).norm() / ref.norm()).item() < 0.05
 
