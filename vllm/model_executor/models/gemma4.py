@@ -345,14 +345,6 @@ class Gemma4MLP(nn.Module):
         self.act_fn = get_act_and_mul_fn(hidden_activation)
         # Set when VLLM_GEMMA4_W12 fuses the activation into gate_up.
         self.w12_fused_act = False
-        # W12 replaces these BF16 weights after loading, superseding cuDNN.
-        if envs.VLLM_GEMMA4_DENSE_CUDNN and not envs.VLLM_GEMMA4_W12:
-            from vllm.model_executor.layers.gemma4_dense_cudnn import (
-                install_gemma4_mlp_cudnn,
-            )
-
-            install_gemma4_mlp_cudnn(self.gate_up_proj)
-            install_gemma4_mlp_cudnn(self.down_proj)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)

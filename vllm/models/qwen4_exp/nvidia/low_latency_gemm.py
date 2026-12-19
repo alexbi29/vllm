@@ -56,7 +56,6 @@ QWEN4_EXP_SM120_OPT_IN_GEMM_PLANS: dict[
         2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, vector_width=4, static_k=2560),
         4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, vector_width=4, static_k=2560),
         8: SkinnyGemmConfig(8, 64, 4, k_unroll=2, vector_width=4, static_k=2560),
-        16: SkinnyGemmConfig(16, 32, 2, k_unroll=2, vector_width=4, static_k=2560),
     },
     # router.
     (512, 2560): {
