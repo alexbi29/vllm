@@ -17,9 +17,17 @@ logger = init_logger(__name__)
 # Attention/logits projections and other rows retain Torch's implementation.
 _TACTIC = (10, ((12, 18),))
 # 0.7.4 retains the BF16 graph builder; its wrapper resolves tuning buckets
-# per call. 0.7.6.post1 has the same audited builder and override-shape APIs.
+# per call. 0.7.6.post1 and 0.7.7 have the same audited builder and override-shape
+# APIs (0.7.7: all 29 functions on this path are source-identical).
 # Execution below still requires the observed exact zero-scratch plan.
-_FLASHINFER_VERSIONS = ("0.7.0.post1", "0.7.2", "0.7.2.post1", "0.7.4", "0.7.6.post1")
+_FLASHINFER_VERSIONS = (
+    "0.7.0.post1",
+    "0.7.2",
+    "0.7.2.post1",
+    "0.7.4",
+    "0.7.6.post1",
+    "0.7.7",
+)
 _SHAPES = {(4224, 2816), (2816, 2112)}
 _ROWS = {2, 3, 4, 6, 8}
 _DISPATCH: Counter[str] = Counter()
