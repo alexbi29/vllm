@@ -90,8 +90,8 @@ The November 1 screen used NVIDIA `Gemma-4-26B-A4B-NVFP4` revision
 `a19cfe00be84568a6867111c9a68c9c44fdcffe6` and the 26B assistant revision
 `6e5aaaf4c42b98394530b8fda2e95cadd65c151c`, one RTX PRO6000 Blackwell 96GB,
 TP1, 450 W, MTP3 with an FP8 draft-head copy, 32 slots, async batch 8192, .96 GPU memory
-utilization and 262144 context. BF16 compact KV/no-V and the audited
-`VLLM_GEMMA4_DENSE_CUDNN=1` shared MLP were held fixed.
+utilization and 262144 context. BF16 compact KV/no-V and a since
+removed cuDNN shared MLP were held fixed.
 
 Measurements use integration 22e973ca0f versus its query-only port fac53cdb72,
 with the same Torch 2.14/Triton 3.8/FlashInfer 0.7.2.post1/native stack. They are
