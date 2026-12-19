@@ -416,6 +416,9 @@ class _LMHeadSubsetMethod(UnquantizedEmbeddingMethod):
     The ranges are row slices of the shared weight, so no memory is copied.
     """
 
+    # LogitsProcessor must call `apply` even when head_dtype differs.
+    scores_token_ranges = True
+
     def __init__(self, ranges: list[tuple[int, int]]):
         super().__init__()
         self.ranges = ranges

@@ -66,11 +66,17 @@ def _target_head(seed: int = 0) -> ParallelLMHead:
     return head.to("cuda", torch.bfloat16)
 
 
-def _copy(head: ParallelLMHead, quantization: str) -> ParallelLMHead:
-    """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
+def _spec(quantization: str | None):
+    if quantization is None:
+        return None
     spec = QuantizationConfigArgs(lm_head=quantization).lm_head
     assert spec is not None
-    return quantized_lm_head_copy(head, spec)
+    return spec
+
+
+def _copy(head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+    """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
+    return quantized_lm_head_copy(head, _spec(quantization))
 
 
 def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -110,7 +116,7 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
-    if quantization == "fp8":
+    if quantization == "fp8_per_channel":
         from vllm.model_executor.layers.quantization.online.fp8 import (
             _fp8_channel_scale,
             _fp8_quant_per_channel,
@@ -164,7 +170,7 @@ def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
 
     target = object.__new__(DeepseekV41LLMForCausalLM)
     torch.nn.Module.__init__(target)
-    target.lm_head = _target_head(monkeypatch)
+    target.lm_head = _target_head()
     target.logits_processor = LogitsProcessor(VOCAB)
     hidden = torch.randn(12, HIDDEN, device="cuda", dtype=torch.bfloat16)
     bf16 = target.logits_processor(target.lm_head, hidden)
@@ -366,7 +372,7 @@ def test_token_ranges_rejects_invalid(ranges):
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
 def test_token_ranges_quantize_only_their_rows(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):
@@ -380,7 +386,7 @@ def test_token_ranges_quantize_only_their_rows(
     head = _target_head()
     ranges = [(0, 1000), (3900, VOCAB)]
     rows = sum(b - a for a, b in ranges)
-    draft_head = subset_lm_head_copy(head, ranges, quantization)
+    draft_head = subset_lm_head_copy(head, ranges, _spec(quantization))
     compact = draft_head.compact
     assert compact.weight.dtype != torch.bfloat16
     assert compact.output_size_per_partition == rows
@@ -395,10 +401,10 @@ def test_token_ranges_quantize_only_their_rows(
     ref = logits_processor(head, hidden).float()
     assert torch.isneginf(out[:, ~inside]).all()
     rel_err = (out[:, inside] - ref[:, inside]).norm() / ref[:, inside].norm()
-    assert rel_err < (0.05 if quantization == "fp8" else 0.15)
-    if quantization == "fp8":
+    assert rel_err < (0.05 if quantization == "fp8_per_channel" else 0.15)
+    if quantization == "fp8_per_channel":
         # Per-row scales: the rows quantize exactly as in a full quantized head.
-        full = logits_processor(quantized_lm_head_copy(head, "fp8"), hidden).float()
+        full = logits_processor(_copy(head, "fp8_per_channel"), hidden).float()
         torch.testing.assert_close(out[:, inside], full[:, inside])
 
     drafter = torch.nn.Module()
@@ -406,7 +412,7 @@ def test_token_ranges_quantize_only_their_rows(
     ptrs = {k: t.data_ptr() for k, t in _tensors(compact).items()}
     head.weight.data.copy_(_target_head(seed=1).weight)
     refresh_quantized_lm_heads(drafter)
-    fresh = _tensors(subset_lm_head_copy(head, ranges, quantization).compact)
+    fresh = _tensors(subset_lm_head_copy(head, ranges, _spec(quantization)).compact)
     for name, tensor in _tensors(compact).items():
         assert tensor.data_ptr() == ptrs[name]
         if name != "workspace":
@@ -428,7 +434,7 @@ def test_token_ranges_accept_draft_head_quantization():
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", [None, "fp8"])
+@pytest.mark.parametrize("quantization", [None, "fp8_per_channel"])
 @pytest.mark.parametrize(
     ("shard", "expected_rows"),
     [(0, [(0, 1000)]), (1, [(1900, 2000)]), ("empty", [])],
@@ -471,7 +477,7 @@ def test_token_ranges_follow_the_vocab_shard(
         added_vocab_end_index=start + half,
     )
     ranges = [(0, 1000), (3900, VOCAB)] if shard != "empty" else [(1000, 1500)]
-    draft_head = subset_lm_head_copy(head, ranges, quantization)
+    draft_head = subset_lm_head_copy(head, ranges, _spec(quantization))
     assert getattr(draft_head.quant_method, "ranges", None) == expected_rows
     assert hasattr(draft_head, "compact") == bool(quantization and expected_rows)
 
@@ -490,3 +496,26 @@ def test_token_ranges_follow_the_vocab_shard(
             torch.testing.assert_close(got, ref, rtol=0, atol=0)
         else:
             assert ((got - ref).norm() / ref.norm()).item() < 0.05
+
+
+@pytest.mark.parametrize(
+    ("quantization", "min_top1"),
+    [
+        ("fp8_per_channel", 0.9),
+        pytest.param("nvfp4_weight_only", 0.75, marks=requires_nvfp4),
+    ],
+)
+def test_quantized_draft_head_with_fp32_target_head(
+    default_vllm_config, dist_init, monkeypatch, quantization, min_top1
+):
+    """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
+    copy runs its own kernel and returns fp32 logits like the target head."""
+    head = _target_head()
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+
+    hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ref = logits_processor(head, hidden)
+    out = logits_processor(_copy(head, quantization), hidden)
+    assert ref.dtype == out.dtype == torch.float32
+    assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
