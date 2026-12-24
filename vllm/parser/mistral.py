@@ -498,6 +498,10 @@ class MistralParser(ParserEngine):
         # The Responses package imports the parsers.
         from vllm.entrypoints.openai.responses.utils import construct_tool_dicts
 
+        tools = construct_tool_dicts(request.tools, request.tool_choice)
+        if not tools:
+            # Only built-in tools: there is no function call to force.
+            return request
         tool_choice: Any = request.tool_choice
         if isinstance(tool_choice, ToolChoiceFunction):
             tool_choice = {"type": "function", "function": {"name": tool_choice.name}}
@@ -507,7 +511,7 @@ class MistralParser(ParserEngine):
                 request=MistralChatCompletionRequest.from_openai(
                     # The grammar does not depend on the conversation.
                     messages=[{"role": "user", "content": ""}],
-                    tools=construct_tool_dicts(request.tools, request.tool_choice),
+                    tools=tools,
                     tool_choice=tool_choice,
                     parallel_tool_calls=request.parallel_tool_calls is not False,
                 ),
