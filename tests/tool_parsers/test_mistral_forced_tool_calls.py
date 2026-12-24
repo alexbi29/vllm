@@ -155,3 +155,14 @@ def test_user_constraint_wins_over_the_forced_call(tokenizer):
 def test_unknown_tool_is_rejected(tokenizer):
     with pytest.raises((VLLMValidationError, ValueError)):
         _responses(tokenizer, {"type": "function", "name": "missing"})
+
+
+def test_required_without_function_tools_is_unchanged(tokenizer):
+    request = ResponsesRequest(
+        model="m",
+        input="Hello",
+        tools=[{"type": "web_search_preview"}],
+        tool_choice="required",
+    )
+    request = MistralParser(tokenizer, request.tools).adjust_request(request)
+    assert request.extract_structured_outputs() is None
