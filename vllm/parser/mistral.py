@@ -18,6 +18,7 @@ from mistral_common.protocol.instruct.request import (
     ChatCompletionRequest as MistralChatCompletionRequest,
 )
 from mistral_common.tokens.tokenizers.base import SpecialTokens
+from openai.types.responses import ToolChoiceFunction
 from pydantic import Field, ValidationError
 
 from vllm.entrypoints.generate.base.protocol import (
@@ -133,6 +134,22 @@ def _mistral_response_format(request: ChatCompletionRequest) -> dict[str, Any]:
             f"`json_schema`, got {request.response_format=}"
         )
     return request.response_format.model_dump(by_alias=True, exclude_none=True)
+
+
+def _is_forced_tool_choice(tool_choice: Any) -> bool:
+    return tool_choice == "required" or isinstance(
+        tool_choice, (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction)
+    )
+
+
+def _without_text_before_tool_calls(template: str) -> str:
+    """mistral-common's grammar template with tool calls right after the thinking.
+
+    Its think template lets any text precede a call. When a call is mandatory,
+    a model that starts to answer in text can then neither stop nor be steered
+    to the call, and writes until it runs out of tokens.
+    """
+    return template.replace("fcalls: content? ", "fcalls: ")
 
 
 def _is_pre_v11_tokeniser(model_tokenizer: TokenizerLike) -> bool:
@@ -370,6 +387,15 @@ class MistralParser(ParserEngine):
     ) -> ChatCompletionRequest | ResponsesRequest:
         if not isinstance(request, ResponsesRequest) and request._grammar_from_parser:
             return request
+        if (
+            isinstance(request, ResponsesRequest)
+            and request.tools
+            and request.structured_outputs is None
+            and _is_forced_tool_choice(request.tool_choice)
+            and is_mistral_tokenizer(self.model_tokenizer)
+            and self.model_tokenizer.supports_grammar
+        ):
+            return self._force_responses_tool_call(request)
         so_non_supported_attributes = [
             "regex",
             "choice",
@@ -438,6 +464,8 @@ class MistralParser(ParserEngine):
 
         # Rendering grammar is cached in mistral-common given tools, template and mode.
         template = grammar_factory.select_jinja_template()
+        if _is_forced_tool_choice(request.tool_choice):
+            template = _without_text_before_tool_calls(template)
 
         try:
             mistral_request = MistralChatCompletionRequest.from_openai(
@@ -459,6 +487,39 @@ class MistralParser(ParserEngine):
         if lark_grammar is not None:
             request.structured_outputs = StructuredOutputsParams(grammar=lark_grammar)
             request._grammar_from_parser = True
+        return request
+
+    def _force_responses_tool_call(self, request: ResponsesRequest) -> ResponsesRequest:
+        """Constrain a Responses request to the tool call its `tool_choice` demands.
+
+        The grammar covers the thinking section too, and takes the place of
+        `text.format`, which describes a message this response will not have.
+        """
+        # The Responses package imports the parsers.
+        from vllm.entrypoints.openai.responses.utils import construct_tool_dicts
+
+        tool_choice: Any = request.tool_choice
+        if isinstance(tool_choice, ToolChoiceFunction):
+            tool_choice = {"type": "function", "function": {"name": tool_choice.name}}
+        grammar_factory = self.model_tokenizer.grammar_factory
+        try:
+            grammar = grammar_factory.get_grammar_for_chat_request(
+                request=MistralChatCompletionRequest.from_openai(
+                    # The grammar does not depend on the conversation.
+                    messages=[{"role": "user", "content": ""}],
+                    tools=construct_tool_dicts(request.tools, request.tool_choice),
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=request.parallel_tool_calls is not False,
+                ),
+                template=_without_text_before_tool_calls(
+                    grammar_factory.select_jinja_template()
+                ),
+            )
+        except (ValidationError, InvalidRequestException) as e:
+            raise VLLMValidationError(str(e)) from e
+        assert grammar is not None, "a forced tool call always has a grammar"
+        request._parser_structured_outputs = StructuredOutputsParams(grammar=grammar)
+        request._grammar_from_parser = True
         return request
 
     def _build_guided_schema_pre_v11(
