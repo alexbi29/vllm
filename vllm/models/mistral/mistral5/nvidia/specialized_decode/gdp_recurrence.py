@@ -38,7 +38,8 @@ HEAD_LOGITS = 1 + HOUSEHOLDER  # decay, betas
 
 _NAME = "mistral5_gdp_recurrence"
 _THREADS = 256
-_HALF_SM_BYTES = 110_000  # with the static arrays, over half of an SM's shared memory
+# By SM major version: with the static arrays, over half of an SM's shared memory.
+_HALF_SM_BYTES = {10: 110_000, 12: 40_000}
 _SOURCE = r"""
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -394,6 +395,10 @@ class _Args(ctypes.Structure):
     ]  # fmt: skip
 
 
+def _half_sm_bytes(device: torch.device) -> int:
+    return _HALF_SM_BYTES[torch.cuda.get_device_capability(device)[0]]
+
+
 @cache
 def compile_recurrence(device: torch.device):
     from cuda.bindings import driver as cu
@@ -403,7 +408,7 @@ def compile_recurrence(device: torch.device):
         device, _SOURCE, f"{_NAME}.cu", defines, (_NAME,)
     )
     attribute = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
-    (status,) = cu.cuFuncSetAttribute(function, attribute, _HALF_SM_BYTES)
+    (status,) = cu.cuFuncSetAttribute(function, attribute, _half_sm_bytes(device))
     assert status == cu.CUresult.CUDA_SUCCESS, status
     return function, module
 
@@ -462,7 +467,7 @@ def gdp_recurrence(
     config.hStream = cu.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     # Two CTAs fit an SM. Up to one per SM, unused shared memory keeps them apart.
     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    config.sharedMemBytes = _HALF_SM_BYTES if sms // 2 < ctas <= sms else 0
+    config.sharedMemBytes = _half_sm_bytes(x.device) if sms // 2 < ctas <= sms else 0
     config.attrs, config.numAttrs = [pdl], 1
     pointers = (ctypes.c_void_p * 1)(ctypes.addressof(args))
     (status,) = cu.cuLaunchKernelEx(config, function, ctypes.addressof(pointers), 0)

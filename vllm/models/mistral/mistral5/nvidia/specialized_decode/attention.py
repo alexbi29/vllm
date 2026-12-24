@@ -9,6 +9,7 @@ import torch
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
     FlashInferCutedslMxfp8LinearKernel,
 )
+from vllm.platforms import current_platform
 
 from . import stages
 from .attention_front import GROUP, MAX_ROWS, AttentionFront, Weight
@@ -21,6 +22,8 @@ class FusedAttention(stages.AttentionStage):
 
     @classmethod
     def unsupported(cls, modules):
+        if not current_platform.is_device_capability_family(100):
+            return "SM10x: its CTAs share memory across a cluster"
         if not all(
             attn.indexer is not None
             and attn.indexer.use_fused_fp8

@@ -13,6 +13,8 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
     run_warp_splitk_dense,
 )
 
+from vllm.platforms import current_platform
+
 from .gdp_recurrence import (
     HEAD_COLUMNS,
     HEAD_LOGITS,
@@ -25,6 +27,7 @@ from .stages import GdpStage
 
 _SPLIT_K_ROWS = 16  # cuBLAS past it
 _OUTPUT_TILE = 32
+_SM12X_RING_BYTES = 88 * 1024
 
 
 class FusedGdp(GdpStage):
@@ -92,11 +95,16 @@ def _project(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     k_tile = 256 if k % 256 == 0 else 128
     tiles = k // k_tile
     # A ring of 4 K tiles, or all of o_proj's 5 or 6.
+    token_tile = 8 if rows <= 8 else 16
+    stages = tiles if tiles <= 6 else 4
+    if current_platform.is_device_capability_family(120):
+        # The ring has to fit 99 KiB of shared memory, not 227.
+        stages = min(stages, _SM12X_RING_BYTES // (2 * k_tile * (32 + token_tile)))
     tactic = WarpSplitKTactic(
         output_tile=_OUTPUT_TILE,
-        token_tile=8 if rows <= 8 else 16,
+        token_tile=token_tile,
         k_tile=k_tile,
-        stages=tiles if tiles <= 6 else 4,
+        stages=stages,
         b_loader_warps=2,
     )
     return run_warp_splitk_dense(x, weight.t(), out, pdl=True, tactic=tactic)

@@ -33,8 +33,8 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not any(current_platform.is_device_capability(cap) for cap in (100, 103)),
-    reason="needs SM10x",
+    or not any(current_platform.is_device_capability(cap) for cap in (100, 103, 120)),
+    reason="needs SM10x or SM120",
 )
 
 ROWS = (4, 8, 16, 32, 64)
@@ -133,6 +133,10 @@ def _context(dist_init, workspace_init):
         yield
 
 
+@pytest.mark.skipif(
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120),
+    reason="FlashInfer's Cake kernel, the reference, has no SM12x route",
+)
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("geometry", GEOMETRY)

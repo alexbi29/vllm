@@ -115,7 +115,7 @@ def unsupported(vllm_config: VllmConfig, *, default: bool = False) -> list[str]:
     cudagraph_mode = compilation.cudagraph_mode
     model, differences = _model(vllm_config.model_config.hf_text_config)
     draft_config = spec.draft_model_config if spec is not None else None
-    gpus = (100,) if default else (100, 103)
+    gpus = (100,) if default else (100, 103, 120)
     requirements = {
         f"an {' or '.join(f'SM{sm}' for sm in gpus)} GPU": (
             current_platform.is_cuda()
