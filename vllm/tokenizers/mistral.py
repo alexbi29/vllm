@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
+from contextlib import nullcontext
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, overload
@@ -42,6 +43,10 @@ from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.detokenizer_utils import (
     decode_sentencepiece_with_offsets,
     decode_utf8_with_offsets,
+)
+from vllm.tokenizers.mistral_render_cache import (
+    install_render_cache,
+    token_ids_only,
 )
 from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
 
@@ -259,6 +264,7 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
         self.mistral: MistralCommonTokenizer = tokenizer.tokenizer
         self.instruct: InstructTokenizerBase = self.mistral.instruct_tokenizer
         self.tokenizer: Tokenizer = self.instruct.tokenizer
+        install_render_cache(self.tokenizer, self.instruct.image_encoder)
 
         mode = self.mistral._chat_completion_request_validator._mode
         if mode != ValidationMode.test:
@@ -432,18 +438,19 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
 
         # Remaining kwargs (e.g. reasoning_effort, response_format) reach
         # ChatCompletionRequest.from_openai, which drops unknown fields.
-        return self.transformers_tokenizer.apply_chat_template(
-            conversation=_image_pil_parts_to_urls(messages),
-            tools=tools,
-            continue_final_message=continue_final_message,
-            tokenize=tokenize,
-            padding=padding,
-            truncation=truncation,
-            max_length=max_length,
-            return_tensors=None,
-            return_dict=False,
-            **kwargs,
-        )
+        with token_ids_only() if tokenize else nullcontext():
+            return self.transformers_tokenizer.apply_chat_template(
+                conversation=_image_pil_parts_to_urls(messages),
+                tools=tools,
+                continue_final_message=continue_final_message,
+                tokenize=tokenize,
+                padding=padding,
+                truncation=truncation,
+                max_length=max_length,
+                return_tensors=None,
+                return_dict=False,
+                **kwargs,
+            )
 
     def decode(
         self, ids: Sequence[int] | int, skip_special_tokens: bool = False
