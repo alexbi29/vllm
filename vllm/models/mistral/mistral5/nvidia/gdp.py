@@ -50,6 +50,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral5.nvidia import gdp_recurrence
 from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
@@ -748,6 +749,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             self.o_norm.weight, {"weight_loader": sharded_weight_loader(0)}
         )
 
+        self.fused_decode = self._supports_fused_decode()
+        if self.fused_decode:
+            # Kernels cannot be loaded during a CUDA graph capture.
+            gdp_recurrence.compile_recurrence(
+                torch.device("cuda", torch.accelerator.current_device_index())
+            )
+
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -1032,6 +1040,64 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             f"Expected GDN metadata for {self.prefix}, got {type(metadata)}"
         )
         return metadata
+
+    def _supports_fused_decode(self) -> bool:
+        if not self.vllm_config.kernel_config.mistral5_fused_gdp_decode:
+            return False
+        needs = {
+            "an SM10x or SM120 GPU": current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability((12, 0))
+            ),
+            f"{gdp_recurrence.TOKENS - 1} speculative tokens": (
+                1 + self.num_spec == gdp_recurrence.TOKENS
+            ),
+            "BF16 convolution and FP32 recurrent states": (
+                self.get_state_dtype() == (torch.bfloat16, torch.float32)
+            ),
+            "Mistral 5's head sizes": (
+                self.conv_kernel_size == 4
+                and self.num_householder == gdp_recurrence.HOUSEHOLDER
+                and self.head_k_dim == gdp_recurrence.KEY
+                and self.head_v_dim == gdp_recurrence.VALUE
+                and self.local_k_heads == self.local_v_heads
+            ),
+            "no batch invariance": not envs.VLLM_BATCH_INVARIANT,
+        }
+        missing = [need for need, met in needs.items() if not met]
+        if missing:
+            raise ValueError(f"mistral5_fused_gdp_decode needs {'; '.join(missing)}")
+        logger.info_once("Mistral5: linear-attention decode windows run fused")
+        return True
+
+    def _fused_decode_windows(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The slots and accepted counts of a batch of full speculative windows,
+        None for any other batch. Piecewise CUDA graphs capture this module's
+        projections but run its recurrence eagerly, so they stay unfused."""
+        if (
+            not self.fused_decode
+            or torch.compiler.is_compiling()
+            or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        ):
+            return None
+        metadata = self._metadata()
+        if (
+            metadata is None
+            or metadata.num_prefills
+            or metadata.num_decodes
+            or metadata.num_spec_decodes * gdp_recurrence.TOKENS != num_tokens
+            or metadata.num_spec_decode_tokens != num_tokens
+            or metadata.spec_state_indices_tensor is None
+            or metadata.num_accepted_tokens is None
+        ):
+            return None
+        slots = metadata.spec_state_indices_tensor[: metadata.num_spec_decodes]
+        if slots.shape[1] != gdp_recurrence.TOKENS:
+            return None
+        return slots, metadata.num_accepted_tokens[: metadata.num_spec_decodes]
 
     def _use_fused_decode_prep(
         self, metadata: GDNAttentionMetadata | None = None
@@ -1464,6 +1530,26 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         hidden_states, or the same tensor pre-quantized."""
         del positions
         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        if (windows := self._fused_decode_windows(qkv_gate.shape[0])) is not None:
+            conv_state, conv_weight = self._conv_state_and_weight()
+            output = gdp_recurrence.gdp_recurrence(
+                qkv_gate,
+                self._decay_beta(hidden_states),
+                conv_weight,
+                self.o_norm.weight,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+                self.o_norm.eps,
+                conv_state,
+                self.kv_cache[1],
+                *windows,
+                qkv_gate.new_empty(
+                    qkv_gate.shape[0], self.local_v_heads * self.head_v_dim
+                ),
+            )
+            output, _ = call_row_parallel(self.o_proj, output)
+            return output
         mixed_qkv, gate = qkv_gate.split(
             [
                 (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,

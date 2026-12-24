@@ -642,6 +642,12 @@ class KernelConfig:
     layers inside the target model stay excluded.
     """
 
+    mistral5_fused_gdp_decode: bool = False
+    """Run Mistral 5's linear-attention decode windows (convolution, delta rule,
+    output gate and norm) in one CUDA kernel. Needs 3 speculative tokens, FP32
+    recurrent states and an SM10x or SM120 GPU. Other batches keep the separate
+    kernels, whose FP32 states differ in the last bits (about 1e-7 relative)."""
+
     humming_moe_stream_k: bool = True
     """Let Humming's MoE GEMMs split the K dimension of one output tile across
     CTAs (Stream-K). The CTAs add their partial sums in the output's dtype, so
