@@ -126,6 +126,21 @@ def _is_supported_wna16_weight_key(weight_key: QuantKey | None) -> bool:
     )
 
 
+def _without_stream_k(tuning_config: list[Any]) -> list[Any]:
+    """`get_heuristics_config`'s (min_m, max_m, config) table, Stream-K off."""
+    return [
+        (min_m, max_m, {**config, "use_stream_k": False})
+        for min_m, max_m, config in tuning_config
+    ]
+
+
+def _use_stream_k() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config is None or vllm_config.kernel_config.humming_moe_stream_k
+
+
 def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
     env_gemm_type: str | None = envs.VLLM_HUMMING_MOE_GEMM_TYPE
     if env_gemm_type is not None and env_gemm_type.lower() != "auto":
@@ -303,6 +318,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        if not _use_stream_k():
+            self.w13_tuning_config = _without_stream_k(self.w13_tuning_config)
+            self.w2_tuning_config = _without_stream_k(self.w2_tuning_config)
+            logger.info_once("Humming MoE: Stream-K is off")
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)

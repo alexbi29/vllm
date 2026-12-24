@@ -642,6 +642,13 @@ class KernelConfig:
     layers inside the target model stay excluded.
     """
 
+    humming_moe_stream_k: bool = True
+    """Let Humming's MoE GEMMs split the K dimension of one output tile across
+    CTAs (Stream-K). The CTAs add their partial sums in the output's dtype, so
+    BF16 outputs are rounded once per slice, and atomically from four slices on,
+    so repeated calls can differ. `False` accumulates every output in FP32 and
+    rounds it once: outputs are repeatable and closer to the exact product."""
+
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer top-k kernel. Available options:
 
