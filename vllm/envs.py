@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     VLLM_GEMMA4_Q_ONLY_DRAFTING: bool = False
     VLLM_GEMMA4_W12: bool = False
     VLLM_GEMMA4_EXACT_INT4: bool = False
+    VLLM_GEMMA4_COMPACT_PREFILL: bool = True
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -673,6 +674,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # BF16 (tied embedding / LM head, MTP assistant head); bit-exact weights.
     "VLLM_GEMMA4_EXACT_INT4": lambda: bool(
         int(os.getenv("VLLM_GEMMA4_EXACT_INT4", "0"))
+    ),
+    # Native SM120 prefill attention for Gemma4's raw compact global KV. Set to 0
+    # to use the Triton kernel, which also runs where the native one is missing.
+    "VLLM_GEMMA4_COMPACT_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_GEMMA4_COMPACT_PREFILL", "1"))
     ),
     "VLLM_REPLICATE_EMBED": lambda: (
         os.getenv("VLLM_REPLICATE_EMBED", "0").strip().lower() in ("1", "true")

@@ -231,6 +231,139 @@ def test_gemma4_raw_compact_rows_do_not_depend_on_batched_prefill():
     assert torch.equal(alone, batched[: query_lens[0]])
 
 
+@pytest.mark.parametrize("scale", [1.0, 4.0])
+@pytest.mark.parametrize("layout", ["NHD", "HND", "NHD-padded", "HND-padded"])
+@pytest.mark.parametrize("block_size", [64, 256])
+@pytest.mark.parametrize(
+    "sequences",
+    [
+        [(64, 64)],
+        [(257, 257)],
+        [(130, 1003)],
+        # Verification rows, single tokens and odd lengths beside a prefill.
+        [(1, 1), (3, 40), (129, 700), (4, 900), (1, 333), (37, 37)],
+    ],
+)
+def test_gemma4_raw_compact_native_prefill(
+    sequences, block_size, scale, layout, monkeypatch
+):
+    """The native SM120 reader is as accurate as the Triton one, ignores stale
+    rows, is repeatable, and leaves the other rows of `out` alone."""
+    from vllm.v1.attention.ops import gemma4_compact_prefill as native
+    from vllm.v1.attention.ops.gemma4_raw_cache import write_raw_compact_cache
+
+    if not native._has_kernel():
+        pytest.skip("needs the SM120 gemma4_compact_prefill kernel")
+    generator = torch.Generator().manual_seed(20261224)
+    pages = [-(-length // block_size) for _, length in sequences]
+    order = torch.randperm(sum(pages) + 2, generator=generator)
+    tables = torch.zeros((len(sequences), max(pages)), dtype=torch.int32)
+    # Rows that no sequence owns hold NaN. Blocks may be padded, like pages
+    # shared with a larger KV group; NHD is the serving default.
+    words = 2 * block_size * 640
+    cache = torch.full(
+        (len(order), words + (4096 if layout.endswith("padded") else 0)),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device=DEVICE_TYPE,
+    )[:, :words]
+    if layout.startswith("NHD"):
+        cache = cache.unflatten(1, (block_size, 2, 640)).transpose(1, 2)
+    else:
+        cache = cache.unflatten(1, (2, block_size, 640))
+    rope_cpu = _raw_rope_table(1024)
+    gamma_cpu = torch.tensor([0.062255859375], dtype=torch.bfloat16)
+    rope, gamma = rope_cpu.to(DEVICE_TYPE), gamma_cpu.to(DEVICE_TYPE)
+    rows = sum(query_len for query_len, _ in sequences)
+    query = torch.randn(rows, 16, 512, generator=generator).to(torch.bfloat16)
+    expected, row, page = [], 0, 0
+    for seq, (query_len, length) in enumerate(sequences):
+        tables[seq, : pages[seq]] = order[page : page + pages[seq]]
+        page += pages[seq]
+        raw = torch.randn(length, 2, 512, generator=generator).to(torch.bfloat16)
+        logical = torch.arange(length)
+        slots = (
+            tables[seq].long()[logical // block_size] * block_size
+            + logical % block_size
+        )
+        write_raw_compact_cache(
+            raw.to(DEVICE_TYPE),
+            logical.to(DEVICE_TYPE),
+            cache,
+            slots.to(DEVICE_TYPE),
+            rope,
+            gamma,
+            1e-6,
+        )
+        values = raw.to(DEVICE_TYPE).double()
+        values *= torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+        a, b = (values * gamma.double()).chunk(2, -1)
+        c, s = rope[:length, None, :].double().chunk(2, -1)
+        keys = torch.cat([a * c - b * s, b * c + a * s], -1)
+        q = query[row : row + query_len].to(DEVICE_TYPE).double()
+        row += query_len
+        score = scale * torch.einsum("qhd,khd->hqk", q, keys.repeat_interleave(8, 1))
+        last = length - query_len + torch.arange(query_len)
+        hidden = (logical[None, :] > last[:, None]).to(DEVICE_TYPE)
+        score.masked_fill_(hidden, -torch.inf)
+        expected.append(
+            torch.einsum(
+                "hqk,khd->qhd", score.softmax(-1), values.repeat_interleave(8, 1)
+            )
+        )
+    expected = torch.cat(expected)
+    starts = torch.tensor([0] + [query_len for query_len, _ in sequences]).cumsum(0)
+    k, v = cache.transpose(1, 2).split([128, 512], -1)
+    launches = []
+    original = native.compact_prefill
+
+    def counted(**kwargs):
+        launches.append(1)
+        original(**kwargs)
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.ops.triton_unified_attention.compact_prefill", counted
+    )
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_GEMMA4_COMPACT_PREFILL", str(int(enabled)))
+        out = torch.full((rows + 2, 16, 512), 42.0, dtype=torch.bfloat16)
+        out = out.to(DEVICE_TYPE)
+        unified_attention(
+            q=query.to(DEVICE_TYPE),
+            k=k,
+            v=v,
+            out=out[:rows],
+            cu_seqlens_q=starts.to(device=DEVICE_TYPE, dtype=torch.int32),
+            max_seqlen_q=max(query_len for query_len, _ in sequences),
+            seqused_k=torch.tensor(
+                [length for _, length in sequences],
+                dtype=torch.int32,
+                device=DEVICE_TYPE,
+            ),
+            max_seqlen_k=max(length for _, length in sequences),
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=tables.to(DEVICE_TYPE),
+            softcap=0.0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            compact_k_norm=gamma,
+            compact_raw_rope=rope,
+        )
+        assert (out[rows:] == 42).all()
+        return out[:rows]
+
+    triton_out, native_out = run(False), run(True)
+    assert len(launches) == 1
+    assert torch.equal(native_out, run(True))
+    # Four of 512 K dims are rounded to BF16 here and kept in FP32 by Triton.
+    error = (native_out.double() - expected).square().mean()
+    assert error <= 1.05 * (triton_out.double() - expected).square().mean()
+
+
 def test_gemma4_raw_writer_ignores_positions_outside_rope_table():
     """The writer must bound RoPE rows like the reader, never reading past them."""
     from vllm.v1.attention.ops.gemma4_raw_cache import write_raw_compact_cache
