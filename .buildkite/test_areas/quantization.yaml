@@ -20,6 +20,7 @@ steps:
   - vllm/v1/attention/ops/int4_per_token_head.py
   - tests/quantization
   - tests/single_rank_group.py
+  - tests/v1/worker/test_gpu_draft_lm_head.py
   - requirements/test/quantization_deps_cuda.txt
   working_dir: "/vllm-workspace/"
   commands:
@@ -30,6 +31,7 @@ steps:
   # The SM90-only checkpoint currently contains a removed weight_chan_scale
   # parameter. It was not exercised by the previous L4 job.
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
+  - pytest -v -s tests/v1/worker/test_gpu_draft_lm_head.py
   mirror:
     amd:
       label: ":amd: (MI300 DPX) Quantization"
@@ -48,6 +50,7 @@ steps:
       - vllm/v1/attention/ops/int4_per_token_head.py
       - tests/quantization
       - tests/single_rank_group.py
+      - tests/v1/worker/test_gpu_draft_lm_head.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
@@ -63,6 +66,7 @@ steps:
       - pytest -v -s tests/rocm/test_moe_weight_replay.py
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s tests/rocm/test_moe_padding.py
       - pytest -v -s tests/rocm/test_aiter_untuned_shapes.py
+      - pytest -v -s tests/v1/worker/test_gpu_draft_lm_head.py
 
 - label: ":nvidia: (H200 MIG 35GB) Quantized Fusions"
   device: h200_35gb
