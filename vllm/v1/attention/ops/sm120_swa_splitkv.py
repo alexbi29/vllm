@@ -38,6 +38,9 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+# Longest per-request query FlashAttentionImpl routes here.
+SM120_SPLITKV_MAX_QUERY_LEN: int = 16
+
 _LOG2E: float = 1.4426950408889634
 _SM120_DEFAULT_SMS: int = 188
 _DEVICE_NUM_SMS: dict[int, int] = {}
@@ -52,7 +55,9 @@ _STATIC_WORKSPACE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 def _get_device_num_sms(device: torch.device) -> int:
     dev_idx = (
-        device.index if device.index is not None else torch.cuda.current_device()
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
     )
     sms = _DEVICE_NUM_SMS.get(dev_idx)
     if sms is None:
@@ -70,7 +75,9 @@ def _get_workspace(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     needed_rows = num_splits * num_tokens
     dev_idx = (
-        device.index if device.index is not None else torch.cuda.current_device()
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
     )
     if (
         needed_rows <= _MAX_WORKSPACE_ROWS
@@ -196,7 +203,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     pos_lo = (seqlen_k - q_len) + t0
     pos_hi = (seqlen_k - q_len) + t_hi
 
-    if WINDOW > 0:
+    if WINDOW > 0:  # noqa: SIM108 (constexpr branch)
         k_min = tl.maximum(0, pos_lo - (WINDOW - 1))
     else:
         k_min = 0
@@ -226,10 +233,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
             )
         else:
             lse_ptrs = (
-                LsePart_ptr
-                + split_id * stride_ls
-                + global_tok * stride_lt
-                + q_head
+                LsePart_ptr + split_id * stride_ls + global_tok * stride_lt + q_head
             )
             tl.store(
                 lse_ptrs,
@@ -253,9 +257,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
-    SINGLE_PAGE: tl.constexpr = (PAGE_SIZE >= BLOCK_N) and (
-        PAGE_SIZE % BLOCK_N == 0
-    )
+    SINGLE_PAGE: tl.constexpr = (PAGE_SIZE >= BLOCK_N) and (PAGE_SIZE % BLOCK_N == 0)
     step = 1 if SINGLE_SPLIT else num_splits
 
     for n in range(n_lo + split_id, n_hi, step):
@@ -271,9 +273,9 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
         else:
             page_idx = keys // PAGE_SIZE
             page_off = (keys % PAGE_SIZE).to(tl.int64)
-            phys_page = tl.load(
-                bt_req_ptr + page_idx, mask=key_valid, other=0
-            ).to(tl.int64)
+            phys_page = tl.load(bt_req_ptr + page_idx, mask=key_valid, other=0).to(
+                tl.int64
+            )
 
         kv_rows = tl.multiple_of(
             phys_page * stride_kb + page_off * stride_kn + kh_off, HEAD_DIM
@@ -350,12 +352,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
             + q_head[:, None] * stride_ph
             + offs_d[None, :]
         )
-        lse_ptrs = (
-            LsePart_ptr
-            + split_id * stride_ls
-            + global_tok * stride_lt
-            + q_head
-        )
+        lse_ptrs = LsePart_ptr + split_id * stride_ls + global_tok * stride_lt + q_head
         tl.store(part_ptrs, out_tile, mask=row_valid[:, None])
         tl.store(lse_ptrs, lse, mask=row_valid)
 
@@ -391,9 +388,7 @@ def _sm120_swa_gqa_splitkv_combine_kernel(
         if lse_s > -float("inf"):
             part_s = tl.load(OutPart_ptr + s * stride_ps + base_part + offs_d)
             m_new = tl.maximum(m_i, lse_s)
-            alpha = tl.where(
-                m_i == -float("inf"), 0.0, tl.math.exp2(m_i - m_new)
-            )
+            alpha = tl.where(m_i == -float("inf"), 0.0, tl.math.exp2(m_i - m_new))
             beta = tl.math.exp2(lse_s - m_new)
             l_i = l_i * alpha + beta
             acc = acc * alpha + part_s * beta
@@ -436,16 +431,12 @@ def plan_sm120_swa_splitkv(
     if block_m >= 128:
         s1 = max(1, num_sms // base_ctas)
         target_ctas = (
-            num_sms
-            if (s1 * base_ctas >= int(0.80 * num_sms))
-            else (2 * num_sms)
+            num_sms if (s1 * base_ctas >= int(0.80 * num_sms)) else (2 * num_sms)
         )
         if window > 0:
             max_window_tiles = (window + max_seqlen_q + block_n - 1) // block_n
             max_window_splits = max(1, (max_window_tiles + 3) // 4)
-            raw_splits = min(
-                max_window_splits, max(1, target_ctas // base_ctas)
-            )
+            raw_splits = min(max_window_splits, max(1, target_ctas // base_ctas))
         else:
             raw_splits = min(96, max(1, target_ctas // base_ctas))
     else:
@@ -453,9 +444,7 @@ def plan_sm120_swa_splitkv(
         if window > 0:
             max_window_tiles = (window + max_seqlen_q + block_n - 1) // block_n
             max_window_splits = max(1, (max_window_tiles + 1) // 2)
-            raw_splits = min(
-                32, max_window_splits, max(1, target_ctas // base_ctas)
-            )
+            raw_splits = min(32, max_window_splits, max(1, target_ctas // base_ctas))
         else:
             raw_splits = min(64, max(1, target_ctas // base_ctas))
 

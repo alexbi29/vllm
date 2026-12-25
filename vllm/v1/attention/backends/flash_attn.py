@@ -48,6 +48,7 @@ from vllm.v1.attention.ops.dcp import (
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.sm120_swa_splitkv import (
+    SM120_SPLITKV_MAX_QUERY_LEN,
     sm120_swa_gqa_splitkv_attention,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -78,6 +79,7 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    max_decode_query_len,
 )
 from vllm.v1.attention.ops.dcp import (
     run_split_fa2_dcp_context_attention,
@@ -802,6 +804,31 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         kv_cache_spec: "KVCacheSpec",
     ) -> AttentionCGSupport:
         return cls._cudagraph_support
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_spec: "KVCacheSpec",
+    ) -> int | None:
+        # FA2 plans from the host query length, but on SM12x every multi-token
+        # decode of these layers runs sm120_swa_gqa_splitkv_attention, which
+        # reads each request's length from the device query_start_loc. Keep in
+        # step with FlashAttentionImpl._can_use_sm120_swa_splitkv.
+        max_query_len = max_decode_query_len(vllm_config)
+        if (
+            cls._cudagraph_support == AttentionCGSupport.ALWAYS
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(120)
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or not isinstance(kv_cache_spec, AttentionSpec)
+            or kv_cache_spec.head_size != 128
+            or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
+            or kv_cache_spec.dtype not in (torch.bfloat16, torch.float16)
+            or not 2 <= max_query_len <= SM120_SPLITKV_MAX_QUERY_LEN
+        ):
+            return None
+        return max_query_len
 
     def _get_scheduler_metadata(
         self,
@@ -1616,7 +1643,7 @@ class FlashAttentionImpl(AttentionImpl):
 
             if (
                 self._can_use_sm120_swa_splitkv
-                and 1 <= max_seqlen_q <= 16
+                and 1 <= max_seqlen_q <= SM120_SPLITKV_MAX_QUERY_LEN
                 and mm_mask_mod is None
                 and rswa_mask_mod_fn is None
                 and dynamic_causal is None
@@ -1630,9 +1657,7 @@ class FlashAttentionImpl(AttentionImpl):
                     )
                 else:
                     is_swa = (
-                        sw is not None
-                        and sw[0] >= 0
-                        and (sw[1] == 0 or sw[1] == sw[0])
+                        sw is not None and sw[0] >= 0 and (sw[1] == 0 or sw[1] == sw[0])
                     )
                     is_global_verify = False
 
