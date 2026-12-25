@@ -16,6 +16,11 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.gemma4_compact_prefill import (
+    COMPACT_PREFILL_MIN_QUERY_LEN,
+    compact_prefill,
+    compact_prefill_supported,
+)
 from vllm.v1.attention.ops.gemma4_raw_cache import load_raw_metadata
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
@@ -1652,11 +1657,7 @@ def unified_attention(
     is_xpu = current_platform.is_xpu()
     tuned_large_head = False
     # Compact KV reconstructs K in shared memory and has its own launch tuning.
-    if (
-        current_platform.is_cuda()
-        and not is_batch_invariant
-        and compact_k_norm is None
-    ):
+    if current_platform.is_cuda() and not is_batch_invariant and compact_k_norm is None:
         gemma_cfg = _select_gemma_cuda_prefill_config(
             head_size=head_size,
             sliding_window=sliding_window_val,
@@ -2025,6 +2026,36 @@ def unified_attention(
                 )
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+
+    if (
+        compact_raw_rope is not None
+        and not use_3d
+        and max_seqlen_q >= COMPACT_PREFILL_MIN_QUERY_LEN
+        and use_causal
+        and not use_per_seq_causal
+        and not use_mm_prefix
+        and not use_rswa
+        and window_size == (-1, -1)
+        and sinks is None
+        and qq_bias is None
+        and alibi_slopes is None
+        and output_scale is None
+        and softcap == 0
+        and num_queries_per_kv == 8
+        and compact_prefill_supported(k, v)
+    ):
+        compact_prefill(
+            q=q,
+            k=k,
+            out=out,
+            block_table=block_table,
+            seq_lens=seqused_k,
+            query_start=cu_seqlens_q,
+            rope=compact_raw_rope,
+            k_norm=compact_k_norm,
+            scale=softmax_scale,
+        )
+        return
 
     # With a sliding window, splitting the whole sequence into segments leaves
     # most of them outside the window once seq_len exceeds it. For a plain

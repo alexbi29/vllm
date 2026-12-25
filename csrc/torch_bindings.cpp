@@ -359,6 +359,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "w12_embedding(Tensor! out, Tensor ids, Tensor planes, Tensor scale, "
       "Tensor esc_rp, Tensor esc_col, Tensor esc_bf16, int n) -> ()");
+
+  // Prefill attention over Gemma4's raw compact global KV (SM120).
+  // conditionally compiled so impl registration is in source file
+  ops.def(
+      "gemma4_compact_prefill(Tensor q, Tensor cache, Tensor! out, "
+      "Tensor block_table, Tensor seq_lens, Tensor query_start, Tensor rope, "
+      "Tensor k_norm, float scale) -> ()");
 #endif
 
   // Merge attn states
