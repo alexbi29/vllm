@@ -19,6 +19,7 @@ def _context_kv_kernel(
     CACHE_PTRS,
     CACHE,
     SCALE_PTRS,
+    KV_RATIOS,
     SLOTS,
     ROWS,
     NUM_SLOTS,
@@ -31,6 +32,7 @@ def _context_kv_kernel(
     PAGE: tl.constexpr,
     EPS: tl.constexpr,
     FP8: tl.constexpr,
+    NVFP4: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -47,6 +49,9 @@ def _context_kv_kernel(
         + col[None, :]
     )
     key = tl.load(KV + offsets, mask, 0).to(tl.float32)
+    if NVFP4:
+        # Correct the shard's global scale in FP32 before the norm reduction.
+        key = key * tl.load(KV_RATIOS + layer * 2)
     if BLOCK == 128:
         squares = (key * key).reshape((4, 4, 32))
         total = tl.sum(tl.sum(squares, 2), 1)
@@ -76,6 +81,10 @@ def _context_kv_kernel(
         + col[None, :]
     )
     value = tl.load(KV + offsets + HEADS * DIM, mask, 0).to(tl.float32)
+    if NVFP4:
+        # BF16 stores round only after this FP32 correction; FP8 quantization
+        # likewise sees the original-scale value before applying cache scales.
+        value = value * tl.load(KV_RATIOS + layer * 2 + 1)
     if FP8:
         # Preserve BF16 rounding after RoPE.
         key = key.to(KV.dtype.element_ty).to(tl.float32)
@@ -85,6 +94,76 @@ def _context_kv_kernel(
         value = tl.minimum(tl.maximum(value / tl.load(v_scale), -FP8_MAX), FP8_MAX)
     tl.store(cache + address, key, mask)
     tl.store(cache + address + DIM, value, mask)
+
+
+@triton.jit(do_not_specialize=["ROWS"])
+def _context_k_rmsnorm_kernel(
+    K,
+    WEIGHT,
+    RATIOS,
+    OUT,
+    ROWS,
+    LAYERS: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
+    layer_head = tl.program_id(1)
+    layer = (layer_head // HEADS).to(tl.int64)
+    head = layer_head % HEADS
+    col = tl.arange(0, BLOCK)
+    mask = (token[:, None] < ROWS) & (col[None, :] < DIM)
+    offsets = (
+        layer * (ROWS.to(tl.int64) * HEADS * DIM)
+        + token[:, None] * (HEADS * DIM)
+        + head * DIM
+        + col[None, :]
+    )
+    key = tl.load(K + offsets, mask, 0).to(tl.float32)
+    # The fallback writer must include the shard correction in the norm sum.
+    key = key * tl.load(RATIOS + layer * 2)
+    if BLOCK == 128:
+        squares = (key * key).reshape((4, 4, 32))
+        total = tl.sum(tl.sum(squares, 2), 1)
+    else:
+        total = tl.sum(key * key, 1)
+    weight = tl.load(WEIGHT + layer * DIM + col, col < DIM, 0).to(tl.float32)
+    key = key * tl.rsqrt(total / DIM + EPS)[:, None] * weight[None, :]
+    tl.store(OUT + offsets, key.to(OUT.dtype.element_ty), mask)
+
+
+def normalize_context_k_with_ratios(
+    kv: torch.Tensor,
+    weight: torch.Tensor,
+    ratios: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """RMSNorm context K after an FP32 K ratio, preserving BF16 output rounding."""
+    layers, rows, heads, dim = kv.shape
+    assert kv.is_contiguous() and weight.is_contiguous() and ratios.is_contiguous()
+    assert kv.dtype == weight.dtype == torch.bfloat16
+    assert weight.shape == (layers, dim)
+    assert ratios.dtype == torch.float32 and ratios.shape == (layers, 2)
+    assert ratios.device == kv.device and weight.device == kv.device
+    out = torch.empty_like(kv)
+    if rows:
+        _context_k_rmsnorm_kernel[(triton.cdiv(rows, 4), layers * heads)](
+            kv,
+            weight,
+            ratios,
+            out,
+            rows,
+            layers,
+            heads,
+            dim,
+            eps,
+            triton.next_power_of_2(dim),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
 
 
 def store_context_kv(
@@ -97,12 +176,17 @@ def store_context_kv(
     cache: torch.Tensor,
     eps: float,
     scale_ptrs: torch.Tensor | None = None,
+    kv_ratios: torch.Tensor | None = None,
 ) -> None:
     """Normalize, apply NeoX RoPE, and scatter all draft layers' context K/V."""
     rows, layers, _, heads, dim = kv.shape
     fp8 = cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     assert cache.dtype == kv.dtype or fp8
     assert not fp8 or scale_ptrs is not None
+    if kv_ratios is not None:
+        assert kv_ratios.dtype == torch.float32
+        assert kv_ratios.shape == (layers, 2)
+        assert kv_ratios.is_contiguous() and kv_ratios.device == kv.device
     if rows:
         _context_kv_kernel[(triton.cdiv(rows, 4), layers * heads)](
             kv,
@@ -112,6 +196,7 @@ def store_context_kv(
             cache_ptrs,
             cache,
             scale_ptrs,
+            kv_ratios,
             slots,
             rows,
             slots.numel(),
@@ -124,6 +209,7 @@ def store_context_kv(
             cache.shape[2],
             eps,
             fp8,
+            kv_ratios is not None,
             torch.finfo(cache.dtype).max if fp8 else 0.0,
             triton.next_power_of_2(dim),
             num_warps=4,
@@ -172,10 +258,12 @@ class ContextKVWriter:
         rope: torch.Tensor,
         slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
         eps: float,
+        kv_ratios: torch.Tensor | None = None,
     ) -> None:
         """`kv` `[N, L, 2, nkv, hd]` of the `attns` (`Attention` layers),
         `weight` `[L, hd]`, `rope` the full-rotary cos/sin cache in `kv`'s dtype.
-        No slot mapping stores nothing."""
+        No slot mapping stores nothing. `kv_ratios` is `[layers, 2]` FP32
+        in packed K/V order when the projection uses a shared g_max."""
         slots = shared_slot_mapping(slot_mapping)
         if slots is None:
             assert not isinstance(slot_mapping, list) or all(
@@ -217,4 +305,5 @@ class ContextKVWriter:
             cache.view(fp8) if fp8 else cache,
             eps,
             self._ptrs[1],
+            kv_ratios,
         )

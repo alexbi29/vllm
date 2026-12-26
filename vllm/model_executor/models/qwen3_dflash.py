@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import math
 from collections.abc import Iterable
 
 import regex as re
@@ -46,6 +47,7 @@ from vllm.model_executor.utils import (
 )
 from vllm.models.common.ops.draft_context_kv import (
     ContextKVWriter,
+    normalize_context_k_with_ratios,
     shared_slot_mapping,
 )
 from vllm.multimodal.inputs import NestedTensors
@@ -96,6 +98,54 @@ def _is_nvfp4_context_kv_linear(layer: nn.Module | None) -> bool:
             getattr(layer, "quant_method", None), UnquantizedLinearMethod
         )
     )
+
+
+def _is_nvfp4_context_kv_ratio_case(layers_attn: list[nn.Module]) -> bool:
+    """Whether the narrowly scoped original-scale NVFP4 path is eligible.
+
+    Other NVFP4 checkpoints retain the existing fused rescaling behavior.  The
+    ratio path is deliberately limited to the bias-free W4A16, TP1 BF16 case;
+    in particular, it must not silently change W4A4 or FP8-cache semantics.
+    """
+    if not layers_attn:
+        return False
+    for attn in layers_attn:
+        qkv = getattr(attn, "qkv_proj", None)
+        if not _is_nvfp4_context_kv_linear(qkv):
+            return False
+        quant_config = getattr(qkv, "quant_config", None)
+        if quant_config is None or quant_config.quant_method != "W4A16_NVFP4":
+            return False
+        if (
+            getattr(qkv, "bias", None) is not None
+            or getattr(qkv, "params_dtype", None) != torch.bfloat16
+            or getattr(qkv, "tp_size", None) != 1
+        ):
+            return False
+        attention = getattr(attn, "attn", None)
+        kv_dtype = getattr(attention, "kv_cache_torch_dtype", None)
+        if kv_dtype is None:
+            # Real Attention layers expose the resolved torch dtype.  Keep the
+            # explicit string fallback for lightweight test doubles, but do not
+            # guess what an unresolved ``auto`` cache means.
+            if getattr(attention, "kv_cache_dtype", None) != "bfloat16":
+                return False
+        elif kv_dtype != torch.bfloat16:
+            return False
+    return True
+
+
+def _context_kv_scalar(weight: torch.Tensor, name: str) -> float:
+    """Read one finite, non-negative NVFP4 scale."""
+    if weight.numel() != 1 or not weight.is_floating_point():
+        raise ValueError(f"{name} must be a floating-point scalar")
+    value = weight.reshape(-1)[0].float()
+    if not torch.isfinite(value).item():
+        raise ValueError(f"{name} must be finite")
+    result = float(value)
+    if result < 0.0:
+        raise ValueError(f"{name} must be non-negative")
+    return result
 
 
 _QKV_PARAM = re.compile(
@@ -726,7 +776,10 @@ class DFlashQwen3Model(nn.Module):
         layers_attn = [getattr(layer, "self_attn", None) for layer in self.layers]
         self._context_kv_proj: ReplicatedLinear | None = None
         self._context_kv_is_nvfp4: bool = False
+        self._context_kv_use_ratios: bool = False
+        self._context_kv_ratios: torch.Tensor | None = None
         self._context_kv_ws2: dict[tuple[int, str], float] = {}
+        self._context_kv_block_scale_shards: set[tuple[int, str]] = set()
         self._context_kv_input_scale: torch.Tensor | None = None
         if layers_attn and all(
             _is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn
@@ -736,8 +789,15 @@ class DFlashQwen3Model(nn.Module):
             _is_nvfp4_context_kv_linear(getattr(a, "qkv_proj", None))
             for a in layers_attn
         ):
-            self._context_kv_proj = self._make_context_kv_proj(layers_attn)
-            self._context_kv_is_nvfp4 = True
+            if self._use_nvfp4_context_kv_ratios(layers_attn):
+                self._context_kv_proj = self._make_context_kv_proj(layers_attn)
+                self._context_kv_is_nvfp4 = True
+                self._context_kv_use_ratios = True
+            else:
+                # Preserve the pre-existing behavior for unsupported NVFP4
+                # formats rather than silently changing their numerics.
+                self._context_kv_proj = self._make_context_kv_proj(layers_attn)
+                self._context_kv_is_nvfp4 = True
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
@@ -777,13 +837,24 @@ class DFlashQwen3Model(nn.Module):
         k_norm = torch.stack([a.k_norm.weight.data for a in layers_attn], dim=0)
         refill_derived(self, "_k_norm_weights", k_norm.contiguous())
 
+    def _use_nvfp4_context_kv_ratios(self, layers_attn: list[nn.Module]) -> bool:
+        """Limit the candidate to the base context projection/norm/RoPE path."""
+        cls, base = type(self), DFlashQwen3Model
+        return (
+            get_tensor_model_parallel_world_size() == 1
+            and _is_nvfp4_context_kv_ratio_case(layers_attn)
+            and cls._project_context_kv is base._project_context_kv
+            and cls._normalize_context_k is base._normalize_context_k
+            and cls._apply_context_rope is base._apply_context_rope
+        )
+
     def _make_context_kv_proj(self, layers_attn: list[nn.Module]) -> ReplicatedLinear:
         """One quantized GEMM over the K/V rows of every layer's QKV projection.
 
         MXFP8 and NVFP4 block scales are per output row, so the fused layer
-        holds every draft layer's K/V rows directly. For NVFP4, per-shard
-        `weight_scale_2` differences are folded into `weight_scale` at the end
-        of `load_weights` before `process_weights_after_loading`.
+        holds every draft layer's K/V rows directly. The legacy NVFP4 path
+        folds per-shard `weight_scale_2` differences into `weight_scale`;
+        the ratio path preserves those bytes and corrects K/V in the writer.
         """
         first = layers_attn[0].qkv_proj
         proj = ReplicatedLinear(
@@ -811,16 +882,25 @@ class DFlashQwen3Model(nn.Module):
         """Load this rank's rows of a layer's K or V checkpoint tensor into the
         fused context projection, sharded as the layer's QKV projection does."""
         assert self._context_kv_proj is not None
+        use_ratios = getattr(self, "_context_kv_use_ratios", False)
+        key = (layer_idx, shard_id)
         if param_name == "weight_scale_2":
             if getattr(self, "_context_kv_is_nvfp4", False):
-                self._context_kv_ws2[(layer_idx, shard_id)] = float(
-                    weight.reshape(-1)[0].item()
-                )
+                if use_ratios:
+                    if key in self._context_kv_ws2:
+                        raise ValueError(f"duplicate NVFP4 global scale for {key}")
+                    self._context_kv_ws2[key] = _context_kv_scalar(
+                        weight, f"NVFP4 global scale for {key}"
+                    )
+                else:
+                    self._context_kv_ws2[key] = float(weight.reshape(-1)[0].item())
             return
         if param_name == "input_scale":
             if getattr(self, "_context_kv_is_nvfp4", False) and (
                 getattr(self._context_kv_proj, "input_scale", None) is not None
             ):
+                if use_ratios:
+                    _context_kv_scalar(weight, f"NVFP4 input scale for {key}")
                 val = weight.reshape(-1)[:1].float()
                 if self._context_kv_input_scale is None:
                     self._context_kv_input_scale = val.clone()
@@ -836,15 +916,86 @@ class DFlashQwen3Model(nn.Module):
         offset = self._context_kv_offsets[layer_idx]
         if shard_id == "v":
             offset += attn.kv_size
+        if use_ratios and param_name == "weight_scale":
+            if key in self._context_kv_block_scale_shards:
+                raise ValueError(f"duplicate NVFP4 block scales for {key}")
+            if (
+                rows.ndim != 2
+                or rows.shape[0] != attn.kv_size
+                or not rows.is_floating_point()
+                or not torch.isfinite(rows.float()).all().item()
+            ):
+                raise ValueError(f"invalid NVFP4 block scales for {key}")
+            self._context_kv_block_scale_shards.add(key)
         param = getattr(self._context_kv_proj, param_name)
         param.weight_loader(param, rows, offset)
+        if use_ratios and param_name == "weight_scale":
+            loaded = param.data.narrow(0, offset, attn.kv_size)
+            if not torch.isfinite(loaded.float()).all().item():
+                raise ValueError(f"non-finite loaded NVFP4 block scales for {key}")
+
+    def _finalize_nvfp4_context_kv_ratios(self, proj: ReplicatedLinear) -> None:
+        """Publish original block scales, one g_max, and packed K/V ratios.
+
+        The ratio tensor has shape `[layers, 2]` and follows the fused
+        projection's `[layer, K/V]` order.  Validation is completed before
+        either the global scale or an existing ratio allocation is changed.
+        """
+        expected = {
+            (layer_idx, shard_id)
+            for layer_idx in range(len(self.layers))
+            for shard_id in ("k", "v")
+        }
+        loaded = set(self._context_kv_ws2)
+        if loaded != expected:
+            raise ValueError(
+                "incomplete NVFP4 global-scale metadata: "
+                f"missing={sorted(expected - loaded)}, "
+                f"unexpected={sorted(loaded - expected)}"
+            )
+        loaded_blocks = set(self._context_kv_block_scale_shards)
+        if loaded_blocks != expected:
+            raise ValueError(
+                "incomplete NVFP4 block-scale metadata: "
+                f"missing={sorted(expected - loaded_blocks)}, "
+                f"unexpected={sorted(loaded_blocks - expected)}"
+            )
+        for key, value in self._context_kv_ws2.items():
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"invalid NVFP4 global scale for {key}")
+        if proj.weight_scale_2.numel() != 1:
+            raise ValueError("fused NVFP4 global-scale destination must be scalar")
+        if not torch.isfinite(proj.weight_scale.float()).all().item():
+            raise ValueError("fused NVFP4 block scales must be finite")
+
+        g_max = max(self._context_kv_ws2.values())
+        device = proj.weight_scale.data.device
+        g_shard = torch.tensor(
+            [
+                self._context_kv_ws2[(layer_idx, shard_id)]
+                for layer_idx in range(len(self.layers))
+                for shard_id in ("k", "v")
+            ],
+            dtype=torch.float32,
+            device=device,
+        ).view(len(self.layers), 2)
+        ratios = torch.zeros_like(g_shard)
+        if g_max > 0.0:
+            ratios.copy_(g_shard / g_max)
+        # A zero maximum deliberately produces zero ratios, never a division
+        # by zero.  refill_derived keeps captured graph addresses stable on
+        # subsequent reloads with the same shape and device.
+        refill_derived(self, "_context_kv_ratios", ratios)
+        proj.weight_scale_2.data.fill_(g_max)
 
     def _finalize_nvfp4_context_kv_scales(self) -> None:
-        """Fold per-shard NVFP4 `weight_scale_2` values into block scales so all
-        layers share one `weight_scale_2 = max(ws2)` in `_context_kv_proj`."""
+        """Finalize either original-scale ratios or legacy block rescaling."""
         proj = self._context_kv_proj
         assert proj is not None
-        if self._context_kv_ws2:
+        if getattr(self, "_context_kv_use_ratios", False):
+            self._finalize_nvfp4_context_kv_ratios(proj)
+        elif self._context_kv_ws2:
+            # Legacy path for NVFP4 formats outside the narrow ratio case.
             ws2_max = max(self._context_kv_ws2.values())
             if ws2_max > 0.0:
                 ws_param = proj.weight_scale.data
@@ -1028,6 +1179,15 @@ class DFlashQwen3Model(nn.Module):
         )
 
     def _normalize_context_k(self, all_k: torch.Tensor) -> torch.Tensor:
+        if self._context_kv_use_ratios:
+            if self._context_kv_ratios is None:
+                raise RuntimeError("NVFP4 context K/V ratios are not initialized")
+            return normalize_context_k_with_ratios(
+                all_k,
+                self._k_norm_weights,
+                self._context_kv_ratios,
+                self._rms_norm_eps,
+            )
         # --- Grouped RMSNorm K across all layers ([L, num_ctx, nkv, hd]) ---
         # The weight is selected per layer by the outermost (layer) index.
         all_k_normed = torch.empty_like(all_k)
@@ -1064,11 +1224,14 @@ class DFlashQwen3Model(nn.Module):
 
         writer = self._fused_context_kv_writer
         slots = shared_slot_mapping(context_slot_mapping)
-        if (
+        use_fused_writer = (
             writer is not None
             and slots is not None
             and context_states.dtype == torch.bfloat16
-        ):
+        )
+        if use_fused_writer:
+            if self._context_kv_use_ratios and self._context_kv_ratios is None:
+                raise RuntimeError("NVFP4 context K/V ratios are not initialized")
             # One launch for every layer's K norm, RoPE and cache insert.
             all_kv = self._project_context_kv_token_major(
                 context_states, num_ctx, L, nkv, hd
@@ -1081,6 +1244,9 @@ class DFlashQwen3Model(nn.Module):
                 self._rope_cos_sin_cache.to(all_kv.dtype),
                 slots,
                 self._rms_norm_eps,
+                kv_ratios=(
+                    self._context_kv_ratios if self._context_kv_use_ratios else None
+                ),
             )
             return
 
@@ -1095,6 +1261,14 @@ class DFlashQwen3Model(nn.Module):
         v_scale = getattr(self.layers[0].self_attn, "v_scale", None)
         if v_scale is not None:
             all_v.mul_(v_scale)
+        if self._context_kv_use_ratios:
+            if self._context_kv_ratios is None:
+                raise RuntimeError("NVFP4 context K/V ratios are not initialized")
+            # Match the fused writer: correct V in FP32 immediately before the
+            # cache store, with one BF16 rounding at the existing store boundary.
+            all_v = (all_v.float() * self._context_kv_ratios[:, 1].view(L, 1, 1, 1)).to(
+                all_v.dtype
+            )
 
         # --- Per-layer cache insert ---
         all_k_final = all_k_normed.view(L, num_ctx, nkv, hd)
@@ -1140,6 +1314,7 @@ class DFlashQwen3Model(nn.Module):
         proj = self._context_kv_proj
         if proj is not None:
             self._context_kv_ws2.clear()
+            self._context_kv_block_scale_shards.clear()
             self._context_kv_input_scale = None
             weights = self._tee_context_kv(weights)
         loader = AutoWeightsLoader(self)
