@@ -1865,3 +1865,19 @@ def test_context_kv_defaults_for_constructor_bypassing_subclass():
     assert model._context_kv_ratios is None
     assert model._context_kv_ratio_mode is False
     assert model._context_kv_dummy_load is False
+
+
+@pytest.mark.parametrize("second_scale", [2.0, float("nan")])
+def test_public_dflash_loader_rejects_duplicate_scale_keys(monkeypatch, second_scale):
+    """The outer dictionary must not hide repeated scale keys from validation."""
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+
+    monkeypatch.setattr(qwen3_dflash, "process_eagle_weight", lambda *args: None)
+    weights = [
+        ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(1.0)),
+        ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(second_scale)),
+        ("layers.0.self_attn.v_proj.weight_scale_2", torch.tensor(4.0)),
+    ]
+    with pytest.raises(ValueError, match="duplicate weight scale"):
+        DFlashQwen3ForCausalLM.load_weights(SimpleNamespace(), weights)

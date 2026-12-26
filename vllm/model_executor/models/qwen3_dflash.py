@@ -1466,6 +1466,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 name = "model." + name
             if "embed_tokens" in name:
                 includes_embed_tokens = True
+            if name in model_weights and name.endswith(
+                (".weight_scale", ".weight_scale_2", ".input_scale")
+            ):
+                raise ValueError(f"duplicate weight scale for {name}")
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
 
