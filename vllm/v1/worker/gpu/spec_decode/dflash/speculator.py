@@ -109,13 +109,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             if all_swa:
                 self._ctx_skip_window = int(sw)
                 cache_cfg = vllm_config.cache_config
-                if not cache_cfg.enable_prefix_caching:
-                    self._ctx_skip_retention_interval = 0
-                else:
-                    ri = getattr(cache_cfg, "prefix_cache_retention_interval", None)
-                    self._ctx_skip_retention_interval = (
-                        int(ri) if ri is not None else None
-                    )
+                # The slicer does not preserve semantic prefix-cache boundaries;
+                # disable it for every prefix-caching configuration.
+                self._ctx_skip_retention_interval = (
+                    None if cache_cfg.enable_prefix_caching else 0
+                )
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
