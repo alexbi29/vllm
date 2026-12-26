@@ -891,10 +891,16 @@ class DFlashQwen3Model(nn.Module):
         proj = self._context_kv_proj
         assert proj is not None
         num_layers = len(self._context_kv_offsets) - 1
+        old = getattr(self, "_context_kv_ratios", None)
+        device = (
+            old.device
+            if isinstance(old, torch.Tensor) and old.device.type != "meta"
+            else proj.weight_scale.device
+        )
         ratios = torch.empty(
             2 * num_layers,
             dtype=torch.float32,
-            device=proj.weight_scale.device,
+            device=device,
         )
         for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
             ratios[2 * layer_idx + (1 if shard_id == "v" else 0)] = ws2_val / ws2_max

@@ -1634,6 +1634,22 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
     assert model._context_kv_ratios[3].item() == 0.0
     assert torch.equal(proj.weight_scale.data, expected_ws)
 
+    # A reload while the projection is temporarily on meta must reuse the
+    # existing real ratio storage rather than publishing a meta tensor.
+    real_ratios = model._context_kv_ratios
+    real_ptr = real_ratios.data_ptr()
+    real_proj = model._context_kv_proj
+    model._context_kv_ws2 = dict(shard_ws2)
+    model._context_kv_proj = SimpleNamespace(
+        weight_scale=SimpleNamespace(device=torch.device("meta"))
+    )
+    model._publish_context_kv_ratios(ws2_max)
+    assert model._context_kv_ratios is real_ratios
+    assert model._context_kv_ratios.data_ptr() == real_ptr
+    assert model._context_kv_ratios.device.type == "cpu"
+    torch.testing.assert_close(model._context_kv_ratios, expected_ratios)
+    model._context_kv_proj = real_proj
+
     # Non-ratio mode keeps the historical fold, applied to the original
     # bytes.
     proj.weight_scale.data.copy_(expected_ws)
