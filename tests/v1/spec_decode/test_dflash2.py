@@ -1589,9 +1589,10 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
     )
     model._finalize_nvfp4_context_kv_scales()
     assert proj.weight_scale_2.item() == 0.0
-    assert model._context_kv_ratios is None
+    assert model._context_kv_ratios is first_ratios
+    assert torch.equal(model._context_kv_ratios, torch.zeros_like(first_ratios))
 
-    # A subsequent positive reload rebuilds ratios (fresh storage).
+    # A subsequent positive reload refills the same owned storage.
     model._context_kv_ws2.clear()
     model._context_kv_input_scale = None
     list(
@@ -1607,7 +1608,7 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
         )
     )
     model._finalize_nvfp4_context_kv_scales()
-    assert model._context_kv_ratios is not None
+    assert model._context_kv_ratios is first_ratios
     torch.testing.assert_close(model._context_kv_ratios, expected_ratios)
 
     # Partial-zero scales (max positive) keep ratio mode with a zero ratio
@@ -1664,8 +1665,26 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
             )
     torch.testing.assert_close(actual_eff, expected_eff, rtol=0.07, atol=1e-7)
 
-    # Incomplete metadata with ratio mode on is rejected: ratios drop, the
-    # folded representation is used (block scales change).
+    # Restore a valid ratio-mode state for the rejection checks.
+    proj.weight_scale.data.copy_(expected_ws)
+    model._context_kv_ratio_mode = True
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in shard_ws2.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+
+    # Incomplete metadata is rejected before any derived state is published.
     proj.weight_scale.data.copy_(expected_ws)
     model._context_kv_ratio_mode = True
     model._context_kv_ws2.clear()
@@ -1681,14 +1700,16 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
             ],
         )
     )
-    model._finalize_nvfp4_context_kv_scales()
-    assert model._context_kv_ratios is None
-    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
-    assert not torch.equal(proj.weight_scale.data, expected_ws)  # folded
+    before_ratios = model._context_kv_ratios
+    before_values = before_ratios.clone()
+    before_ws2 = proj.weight_scale_2.item()
+    with pytest.raises(ValueError, match="refusing to publish"):
+        model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is before_ratios
+    assert torch.equal(model._context_kv_ratios, before_values)
+    assert proj.weight_scale_2.item() == before_ws2
 
-    # Nonfinite metadata is rejected the same way; the historical fold then
-    # propagates the checkpoint's garbage (garbage in, garbage out), so this
-    # stays the last phase.
+    # Nonfinite metadata is rejected the same way, without propagating NaNs.
     proj.weight_scale.data.copy_(expected_ws)
     model._context_kv_ws2.clear()
     model._context_kv_input_scale = None
@@ -1706,9 +1727,11 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
             ],
         )
     )
-    model._finalize_nvfp4_context_kv_scales()
-    assert model._context_kv_ratios is None
-    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
+    with pytest.raises(ValueError, match="refusing to publish"):
+        model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is before_ratios
+    assert torch.equal(model._context_kv_ratios, before_values)
+    assert proj.weight_scale_2.item() == before_ws2
 
 
 def test_nvfp4_context_kv_ratio_eligibility_guards():

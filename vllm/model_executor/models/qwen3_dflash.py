@@ -869,9 +869,11 @@ class DFlashQwen3Model(nn.Module):
         )
 
     def _valid_context_kv_ws2(self) -> bool:
-        """One finite, non-negative `weight_scale_2` per K/V shard of every
-        layer; anything missing, nonfinite or negative rejects the corrected
-        representation and keeps the folded path."""
+        """Whether every K/V shard has one finite, non-negative scale.
+
+        The caller rejects invalid metadata in ratio mode before publishing
+        any derived scale or ratio state.
+        """
         num_layers = len(self._context_kv_offsets) - 1
         expected = {
             (layer_idx, shard_id)
@@ -907,14 +909,22 @@ class DFlashQwen3Model(nn.Module):
         so all layers share one `weight_scale_2` (the historical path)."""
         proj = self._context_kv_proj
         assert proj is not None
+        if (
+            self._context_kv_ratio_mode
+            and self._context_kv_ws2
+            and not self._valid_context_kv_ws2()
+        ):
+            raise ValueError(
+                "incomplete, nonfinite, or negative NVFP4 context K/V "
+                "weight_scale_2 metadata; refusing to publish scales"
+            )
         if self._context_kv_ws2:
             ws2_max = max(self._context_kv_ws2.values())
             if ws2_max > 0.0:
-                if self._context_kv_ratio_mode and self._valid_context_kv_ws2():
+                if self._context_kv_ratio_mode:
                     self._publish_context_kv_ratios(ws2_max)
                 else:
-                    # Reject incomplete or invalid scale metadata by keeping
-                    # the folded representation, and drop stale ratios.
+                    # The historical representation never consumes ratios.
                     self._context_kv_ratios = None
                     ws_param = proj.weight_scale.data
                     for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
@@ -929,9 +939,22 @@ class DFlashQwen3Model(nn.Module):
                                 (shard_scales.float() * ratio).to(ws_param.dtype)
                             )
             else:
-                # Take the existing zero-scale path without division and reset
-                # any previous ratios.
-                self._context_kv_ratios = None
+                # Take the existing zero-scale path without division. Keep
+                # ratio storage alive and zero it in place for graph replay.
+                if self._context_kv_ratio_mode:
+                    ratios = getattr(self, "_context_kv_ratios", None)
+                    if ratios is None:
+                        num_layers = len(self._context_kv_offsets) - 1
+                        ratios = torch.zeros(
+                            2 * num_layers,
+                            dtype=torch.float32,
+                            device=proj.weight_scale.device,
+                        )
+                        refill_derived(self, "_context_kv_ratios", ratios)
+                    else:
+                        ratios.zero_()
+                else:
+                    self._context_kv_ratios = None
             proj.weight_scale_2.data.fill_(ws2_max)
         if self._context_kv_input_scale is not None:
             input_scale = getattr(proj, "input_scale", None)
