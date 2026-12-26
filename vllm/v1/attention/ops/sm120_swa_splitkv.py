@@ -129,6 +129,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     block_table_ptr,
     cu_seqlens_q_ptr,
     seqused_k_ptr,
+    request_mask_ptr,
     Out_ptr,
     OutPart_ptr,
     LsePart_ptr,
@@ -162,6 +163,10 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     pid0 = tl.program_id(0)
     split_id = tl.program_id(1)
     req_id = tl.program_id(2)
+    if request_mask_ptr is not None:
+        tl.static_assert(SINGLE_SPLIT)
+        if not tl.load(request_mask_ptr + req_id):
+            return
 
     kv_head = pid0 % NUM_KV_HEADS
     m_tile = pid0 // NUM_KV_HEADS
@@ -469,6 +474,7 @@ def sm120_swa_gqa_splitkv_attention(
     window_left: int,
     causal: bool = True,
     batch_invariant: bool = False,
+    request_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute SM120 GQA-packed deterministic Split-KV paged attention into `out`."""
     num_actual_tokens, num_heads, head_dim = q.shape
@@ -495,6 +501,11 @@ def sm120_swa_gqa_splitkv_attention(
     tokens_per_tile = block_m // g
     num_m_tiles_per_req = (max_seqlen_q + tokens_per_tile - 1) // tokens_per_tile
     single_split = num_splits == 1
+    if request_mask is not None:
+        # A separate combine pass would overwrite the skipped requests.
+        assert single_split and request_mask.shape == (num_reqs,)
+        assert request_mask.dtype == torch.bool
+        assert request_mask.is_contiguous() and request_mask.device == q.device
 
     if not single_split:
         out_part, lse_part = _get_workspace(
@@ -520,6 +531,7 @@ def sm120_swa_gqa_splitkv_attention(
         block_table,
         cu_seqlens_q,
         seqused_k,
+        request_mask,
         out,
         out_part,
         lse_part,

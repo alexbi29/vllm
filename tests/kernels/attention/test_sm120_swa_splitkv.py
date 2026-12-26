@@ -103,3 +103,179 @@ def test_device_query_lengths_match_reference(window, page, graph):
                 out[row : row + count].double(), expected, rtol=0, atol=2e-2
             )
             row += count
+
+
+@pytest.mark.parametrize(
+    "prefilling, widths",
+    [
+        ([False, False], [16, 16]),
+        ([True, False], [16, 16]),
+        ([False, True], [16, 16]),
+        ([True, True], [16, 16]),
+        ([False, False], [0, 1]),
+        ([False, True], [0, 1]),
+    ],
+)
+def test_invariant_global_verification_matches_decode(
+    monkeypatch, dist_init, prefilling, widths
+):
+    """A short prompt and a verification can have identical query lengths."""
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionBackend,
+        FlashAttentionMetadataBuilder,
+    )
+    from vllm.v1.attention.ops.sm120_swa_splitkv import sm120_swa_gqa_splitkv_attention
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device("cuda")
+    scale = 128**-0.5
+    config = create_vllm_config("Qwen/Qwen3-1.7B", block_size=256)
+    spec = AttentionSpec(
+        block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    with set_current_vllm_config(config):
+        layer = Attention(
+            32,
+            128,
+            scale,
+            num_kv_heads=2,
+            prefix="model.layers.0.attn",
+            attn_backend=FlashAttentionBackend,
+        )
+        builder = FlashAttentionMetadataBuilder(
+            spec, [layer.layer_name], config, device
+        )
+
+        def build(lens, lengths, flags):
+            cm = create_common_attn_metadata(
+                BatchSpec(lens, lengths), 256, device, arange_block_indices=True
+            )
+            cm.is_prefilling = torch.tensor(flags, device="cpu")
+            return builder.build(0, cm)
+
+        gen = torch.Generator(device).manual_seed(29)
+        kv = torch.randn((2, 2, 256, 256), device=device, generator=gen).bfloat16()
+        q = torch.randn((32, 32, 128), device=device, generator=gen).bfloat16()
+        # Both requests extend a cached prefix. Preserve short prefills, and
+        # compare verification against successive one-token decode calls.
+        md = build([64, 64], widths, prefilling)
+        if widths[0] == 0:
+            # A padded batch with an inactive request before the live row.
+            md.num_actual_tokens = 2
+            single = build([64], [1], [prefilling[1]])
+            actual = layer.impl.forward(
+                layer, q, None, None, kv, md, output=torch.empty_like(q)
+            )
+            expected = layer.impl.forward(
+                layer, q[:1], None, None, kv[1:], single, output=torch.empty_like(q[:1])
+            )
+            torch.testing.assert_close(actual[:1], expected, rtol=0, atol=0)
+            return
+        out = layer.impl.forward(
+            layer, q, None, None, kv, md, output=torch.empty_like(q)
+        )
+        expected = torch.empty_like(q)
+        k, v = kv.transpose(1, 2).split(128, dim=-1)
+        sm120_swa_gqa_splitkv_attention(
+            q,
+            k,
+            v,
+            expected,
+            md.query_start_loc,
+            md.seq_lens,
+            md.block_table,
+            max_seqlen_q=16,
+            softmax_scale=scale,
+            window_left=-1,
+            batch_invariant=True,
+        )
+        for j, prefill in enumerate(prefilling):
+            if prefill:
+                continue
+            for t in range(16):
+                i = j * 16 + t
+                single = build([49 + t], [1], [False])
+                layer.impl.forward(
+                    layer,
+                    q[i : i + 1],
+                    None,
+                    None,
+                    kv[j : j + 1],
+                    single,
+                    output=expected[i : i + 1],
+                )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_invariant_speculative_logprobs(tmp_path, monkeypatch, vllm_runner):
+    """Force real multi-row verification by including every possible next ID."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    # Keep process-wide invariant operator registrations out of other tests.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(29)
+        LlamaForCausalLM(config).save_pretrained(tmp_path)
+
+    def run(spec):
+        with vllm_runner(
+            str(tmp_path),
+            dtype="bfloat16",
+            attention_config={
+                "backend": "FLASH_ATTN",
+            },
+            max_model_len=192,
+            max_num_seqs=1,
+            max_num_batched_tokens=192,
+            block_size=256,
+            enforce_eager=True,
+            kv_cache_memory_bytes=32 << 20,
+            gpu_memory_utilization=0.05,
+            skip_tokenizer_init=True,
+            disable_log_stats=False,
+            speculative_config=spec,
+        ) as runner:
+            out = runner.llm.generate(
+                {"prompt_token_ids": list(range(128))},
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=8,
+                    logprobs=4,
+                    detokenize=False,
+                    ignore_eos=True,
+                ),
+            )[0].outputs[0]
+            if spec:
+                metrics = {m.name: m for m in runner.llm.get_metrics()}
+                assert metrics["vllm:spec_decode_num_draft_tokens"].value > 0
+            assert len(out.token_ids) == 8
+            return out.token_ids, out.logprobs
+
+    assert run(None) == run(
+        {
+            "method": "ngram",
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 2,
+            "num_speculative_tokens": 3,
+        }
+    )
