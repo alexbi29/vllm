@@ -19,6 +19,7 @@ def _context_kv_kernel(
     CACHE_PTRS,
     CACHE,
     SCALE_PTRS,
+    RATIOS,
     SLOTS,
     ROWS,
     NUM_SLOTS,
@@ -32,6 +33,7 @@ def _context_kv_kernel(
     EPS: tl.constexpr,
     FP8: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    RATIO_MODE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
@@ -47,6 +49,11 @@ def _context_kv_kernel(
         + col[None, :]
     )
     key = tl.load(KV + offsets, mask, 0).to(tl.float32)
+    if RATIO_MODE:
+        # Per-shard NVFP4 scale ratio `g_shard / g_max` of the fused KV
+        # projection, in FP32 before sum-of-squares and epsilon: the written
+        # K then matches the original shard scale up to the norm rounding.
+        key = key * tl.load(RATIOS + layer * 2).to(tl.float32)
     if BLOCK == 128:
         squares = (key * key).reshape((4, 4, 32))
         total = tl.sum(tl.sum(squares, 2), 1)
@@ -83,6 +90,10 @@ def _context_kv_kernel(
         v_scale = tl.load(SCALE_PTRS + layer * 2 + 1).to(tl.pointer_type(tl.float32))
         key = tl.minimum(tl.maximum(key / tl.load(k_scale), -FP8_MAX), FP8_MAX)
         value = tl.minimum(tl.maximum(value / tl.load(v_scale), -FP8_MAX), FP8_MAX)
+    if RATIO_MODE:
+        # The fused GEMM ran with the largest shard scale; correct V in FP32
+        # immediately before the cache store, preserving the cache rounding.
+        value = value * tl.load(RATIOS + layer * 2 + 1).to(tl.float32)
     tl.store(cache + address, key, mask)
     tl.store(cache + address + DIM, value, mask)
 
@@ -97,12 +108,34 @@ def store_context_kv(
     cache: torch.Tensor,
     eps: float,
     scale_ptrs: torch.Tensor | None = None,
+    ratios: torch.Tensor | None = None,
 ) -> None:
-    """Normalize, apply NeoX RoPE, and scatter all draft layers' context K/V."""
+    """Normalize, apply NeoX RoPE, and scatter all draft layers' context K/V.
+
+    `ratios` (optional): one FP32 `g_shard / g_max` per K/V shard, in the
+    fused projection's packed row order (per layer: K then V). When given,
+    K is scaled in FP32 before sum-of-squares and V is scaled in FP32
+    immediately before the cache store, so the fused GEMM's common largest
+    shard scale is corrected to each shard's original scale with the
+    existing norm, rotary and cache rounding points preserved.
+    """
     rows, layers, _, heads, dim = kv.shape
     fp8 = cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     assert cache.dtype == kv.dtype or fp8
     assert not fp8 or scale_ptrs is not None
+    ratio_mode = ratios is not None
+    if ratio_mode:
+        assert ratios is not None
+        assert (
+            ratios.is_floating_point()
+            and ratios.dtype == torch.float32
+            and ratios.is_contiguous()
+            and ratios.numel() == 2 * layers
+            and ratios.device == kv.device
+        ), (
+            "ratios must be contiguous FP32 with one entry per K/V shard, "
+            f"got {ratios.shape} {ratios.dtype} on {ratios.device}"
+        )
     if rows:
         _context_kv_kernel[(triton.cdiv(rows, 4), layers * heads)](
             kv,
@@ -112,6 +145,7 @@ def store_context_kv(
             cache_ptrs,
             cache,
             scale_ptrs,
+            ratios if ratio_mode else kv,
             slots,
             rows,
             slots.numel(),
@@ -125,6 +159,7 @@ def store_context_kv(
             eps,
             fp8,
             torch.finfo(cache.dtype).max if fp8 else 0.0,
+            ratio_mode,
             triton.next_power_of_2(dim),
             num_warps=4,
             enable_fp_fusion=False,
@@ -172,10 +207,13 @@ class ContextKVWriter:
         rope: torch.Tensor,
         slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
         eps: float,
+        ratios: torch.Tensor | None = None,
     ) -> None:
         """`kv` `[N, L, 2, nkv, hd]` of the `attns` (`Attention` layers),
         `weight` `[L, hd]`, `rope` the full-rotary cos/sin cache in `kv`'s dtype.
-        No slot mapping stores nothing."""
+        No slot mapping stores nothing. `ratios`, when given, corrects the
+        fused projection's common shard scale per layer (see
+        `store_context_kv`)."""
         slots = shared_slot_mapping(slot_mapping)
         if slots is None:
             assert not isinstance(slot_mapping, list) or all(
@@ -217,4 +255,5 @@ class ContextKVWriter:
             cache.view(fp8) if fp8 else cache,
             eps,
             self._ptrs[1],
+            ratios,
         )

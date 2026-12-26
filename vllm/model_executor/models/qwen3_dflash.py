@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import math
 from collections.abc import Iterable
 
 import regex as re
@@ -728,6 +729,8 @@ class DFlashQwen3Model(nn.Module):
         self._context_kv_is_nvfp4: bool = False
         self._context_kv_ws2: dict[tuple[int, str], float] = {}
         self._context_kv_input_scale: torch.Tensor | None = None
+        self._context_kv_ratios: torch.Tensor | None = None
+        self._context_kv_ratio_mode: bool = False
         if layers_attn and all(
             _is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn
         ):
@@ -738,6 +741,9 @@ class DFlashQwen3Model(nn.Module):
         ):
             self._context_kv_proj = self._make_context_kv_proj(layers_attn)
             self._context_kv_is_nvfp4 = True
+            self._context_kv_ratio_mode = self._can_correct_nvfp4_shard_scales(
+                layers_attn, vllm_config
+            )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
@@ -782,8 +788,9 @@ class DFlashQwen3Model(nn.Module):
 
         MXFP8 and NVFP4 block scales are per output row, so the fused layer
         holds every draft layer's K/V rows directly. For NVFP4, per-shard
-        `weight_scale_2` differences are folded into `weight_scale` at the end
-        of `load_weights` before `process_weights_after_loading`.
+        `weight_scale_2` differences are either folded into `weight_scale` at
+        the end of `load_weights` (historical path) or preserved as FP32
+        `g_shard / g_max` ratios under `_context_kv_ratio_mode`.
         """
         first = layers_attn[0].qkv_proj
         proj = ReplicatedLinear(
@@ -839,26 +846,92 @@ class DFlashQwen3Model(nn.Module):
         param = getattr(self._context_kv_proj, param_name)
         param.weight_loader(param, rows, offset)
 
+    def _can_correct_nvfp4_shard_scales(
+        self, layers_attn: list[nn.Module], vllm_config: VllmConfig
+    ) -> bool:
+        """Decide the K/V scale representation before loading: keep the fused
+        NVFP4 projection's original E4M3 block scales, run it with the largest
+        shard scale and correct each shard by an FP32 `g_shard / g_max` ratio
+        after the BF16 GEMM result (K before its norm, V before the cache
+        store). Initially opted in only for the pinned bias-free, serialized
+        W4A16 assistant on TP1 with BF16 activations and KV; everything else
+        keeps the folded representation."""
+        if not layers_attn:
+            return False
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            return False
+        if vllm_config.model_config.dtype != torch.bfloat16:
+            return False
+        return all(
+            a.qkv_proj.bias is None
+            and getattr(a.attn, "kv_cache_dtype", None) == "bfloat16"
+            for a in layers_attn
+        )
+
+    def _valid_context_kv_ws2(self) -> bool:
+        """One finite, non-negative `weight_scale_2` per K/V shard of every
+        layer; anything missing, nonfinite or negative rejects the corrected
+        representation and keeps the folded path."""
+        num_layers = len(self._context_kv_offsets) - 1
+        expected = {
+            (layer_idx, shard_id)
+            for layer_idx in range(num_layers)
+            for shard_id in ("k", "v")
+        }
+        return set(self._context_kv_ws2) == expected and all(
+            math.isfinite(v) and v >= 0.0 for v in self._context_kv_ws2.values()
+        )
+
+    def _publish_context_kv_ratios(self, ws2_max: float) -> None:
+        """Build the FP32 `g_shard / g_max` ratios in the fused projection's
+        packed row order (per layer: K then V) and refill owned storage in
+        place on reload, so captured CUDA graphs keep its address."""
+        proj = self._context_kv_proj
+        assert proj is not None
+        num_layers = len(self._context_kv_offsets) - 1
+        ratios = torch.empty(
+            2 * num_layers,
+            dtype=torch.float32,
+            device=proj.weight_scale.device,
+        )
+        for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
+            ratios[2 * layer_idx + (1 if shard_id == "v" else 0)] = ws2_val / ws2_max
+        refill_derived(self, "_context_kv_ratios", ratios)
+
     def _finalize_nvfp4_context_kv_scales(self) -> None:
-        """Fold per-shard NVFP4 `weight_scale_2` values into block scales so all
-        layers share one `weight_scale_2 = max(ws2)` in `_context_kv_proj`."""
+        """Resolve the fused NVFP4 context K/V scales. In ratio mode the
+        original E4M3 block-scale bytes are kept and the projection runs with
+        one global `weight_scale_2 = max(ws2)`; each shard is corrected by an
+        FP32 `g_shard / g_max` ratio after the BF16 GEMM result. Otherwise
+        fold per-shard `weight_scale_2` differences into the E4M3 block scales
+        so all layers share one `weight_scale_2` (the historical path)."""
         proj = self._context_kv_proj
         assert proj is not None
         if self._context_kv_ws2:
             ws2_max = max(self._context_kv_ws2.values())
             if ws2_max > 0.0:
-                ws_param = proj.weight_scale.data
-                for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
-                    attn = self.layers[layer_idx].self_attn
-                    offset = self._context_kv_offsets[layer_idx]
-                    if shard_id == "v":
-                        offset += attn.kv_size
-                    ratio = ws2_val / ws2_max
-                    if ratio != 1.0:
-                        shard_scales = ws_param.narrow(0, offset, attn.kv_size)
-                        shard_scales.copy_(
-                            (shard_scales.float() * ratio).to(ws_param.dtype)
-                        )
+                if self._context_kv_ratio_mode and self._valid_context_kv_ws2():
+                    self._publish_context_kv_ratios(ws2_max)
+                else:
+                    # Reject incomplete or invalid scale metadata by keeping
+                    # the folded representation, and drop stale ratios.
+                    self._context_kv_ratios = None
+                    ws_param = proj.weight_scale.data
+                    for (layer_idx, shard_id), ws2_val in self._context_kv_ws2.items():
+                        attn = self.layers[layer_idx].self_attn
+                        offset = self._context_kv_offsets[layer_idx]
+                        if shard_id == "v":
+                            offset += attn.kv_size
+                        ratio = ws2_val / ws2_max
+                        if ratio != 1.0:
+                            shard_scales = ws_param.narrow(0, offset, attn.kv_size)
+                            shard_scales.copy_(
+                                (shard_scales.float() * ratio).to(ws_param.dtype)
+                            )
+            else:
+                # Take the existing zero-scale path without division and reset
+                # any previous ratios.
+                self._context_kv_ratios = None
             proj.weight_scale_2.data.fill_(ws2_max)
         if self._context_kv_input_scale is not None:
             input_scale = getattr(proj, "input_scale", None)
@@ -1081,10 +1154,18 @@ class DFlashQwen3Model(nn.Module):
                 self._rope_cos_sin_cache.to(all_kv.dtype),
                 slots,
                 self._rms_norm_eps,
+                self._context_kv_ratios,
             )
             return
 
         all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+        ratios = self._context_kv_ratios
+        if ratios is not None:
+            # The fused projection ran with the largest shard scale; correct
+            # each shard in FP32 exactly once, K before its norm and V before
+            # the cache insert, preserving the subsequent rounding points.
+            all_k = (all_k.float() * ratios[0::2].view(L, 1, 1, 1)).to(all_k.dtype)
+            all_v = (all_v.float() * ratios[1::2].view(L, 1, 1, 1)).to(all_v.dtype)
         all_k_normed = self._normalize_context_k(all_k)
 
         self._apply_context_rope(all_k_normed, context_positions)

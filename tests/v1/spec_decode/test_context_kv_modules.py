@@ -107,3 +107,106 @@ def test_freeing_keeps_context_kv(dist_init, monkeypatch, target, draft, method,
 
     assert len(before) == len(after) == 2 * len(attn_layers)
     assert all(torch.equal(b, a) for b, a in zip(before, after))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_writer_passes_and_refills_ratios(monkeypatch):
+    """`ContextKVWriter` forwards the FP32 shard ratios to the fused store:
+    content matches the direct kernel, an unchanged configuration does not
+    rebuild the pointer tables, and an in-place refill (as `refill_derived`
+    does on reload) is visible to a captured graph replay."""
+    from types import SimpleNamespace
+
+    from vllm import _custom_ops as ops
+    from vllm.models.common.ops import draft_context_kv
+    from vllm.models.common.ops.draft_context_kv import ContextKVWriter
+
+    torch.manual_seed(42)
+    rows, layers, heads, dim, page = 64, 2, 2, 128, 16
+    kv = torch.randn(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(layers, dim, device="cuda", dtype=kv.dtype)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    angles = torch.randn(rows, dim // 2, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), -1).to(kv.dtype)
+    ratios = torch.tensor([0.5, 0.5, 1.0, 1.0], device="cuda", dtype=torch.float32)
+    slots = positions.contiguous()
+    slots[2::4] = -1
+    shape = ((rows + page - 1) // page, layers, heads, page, 2 * dim)
+    storage = torch.zeros(shape, device="cuda", dtype=kv.dtype)
+    caches = list(storage.unbind(1))
+    attns = [
+        SimpleNamespace(
+            kv_cache=caches[i],
+            kv_cache_dtype="bfloat16",
+            attn_backend=SimpleNamespace(get_name=lambda: "FLASH_ATTN"),
+            impl=SimpleNamespace(dcp_world_size=1),
+            kv_sharing_target_layer_name=None,
+        )
+        for i in range(layers)
+    ]
+    writer = ContextKVWriter()
+    h2d_calls = []
+
+    original_h2d = draft_context_kv.async_tensor_h2d
+
+    def counting_h2d(addr, device, dtype):
+        h2d_calls.append(len(addr))
+        return original_h2d(addr, device, dtype)
+
+    monkeypatch.setattr(draft_context_kv, "async_tensor_h2d", counting_h2d)
+
+    def run():
+        writer(attns, kv, weight, positions, rope, slots, 1e-6, ratios)
+
+    # Direct kernel reference: the staged path with the ratio applied to K
+    # before its norm and to V before the store.
+    staged = kv.permute(2, 1, 0, 3, 4).contiguous()
+    keys = torch.empty_like(staged[0])
+    for layer in range(layers):
+        key = staged[0][layer].float() * ratios[2 * layer]
+        key = key * torch.rsqrt((key * key).mean(-1, keepdim=True) + 1e-6)
+        keys[layer] = key
+    ops.rotary_embedding(
+        positions.repeat(layers),
+        keys.view(layers * rows, -1),
+        None,
+        dim,
+        rope,
+        True,
+    )
+    expected = torch.zeros(shape, device="cuda", dtype=kv.dtype)
+    valid = slots >= 0
+    ids = slots[valid]
+    for layer in range(layers):
+        expected[ids // page, layer, :, ids % page, :dim] = keys[layer][valid].to(
+            kv.dtype
+        )
+        expected[ids // page, layer, :, ids % page, dim:] = (
+            staged[1][layer].float() * ratios[2 * layer + 1]
+        )[valid].to(kv.dtype)
+
+    run()
+    torch.testing.assert_close(
+        storage[..., :dim], expected[..., :dim], rtol=0.01, atol=0.015625
+    )
+    assert torch.equal(storage[..., dim:], expected[..., dim:])
+    assert len(h2d_calls) == 1
+
+    # Unchanged configuration: no pointer-table rebuild, no extra H2D copy.
+    run()
+    assert len(h2d_calls) == 1
+
+    # In-place ratio refill is visible to a captured graph replay.
+    storage.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    eager_old = storage.clone()
+    ratios.mul_(1.5)
+    run()
+    eager_new = storage.clone()
+    assert not torch.equal(eager_new, eager_old)
+    storage.zero_()
+    graph.replay()
+    torch.testing.assert_close(storage, eager_new, rtol=0, atol=0)

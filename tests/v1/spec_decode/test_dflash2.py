@@ -254,6 +254,124 @@ def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+def test_beam_context_kv_ratio_mode_matches_reference():
+    """Ratio mode scales K in FP32 before sum-of-squares and V in FP32
+    immediately before the cache store, preserving the existing norm, rotary
+    and cache rounding points. Ones are bit-identical to no ratios; invalid
+    slots keep their sentinels; an in-place ratio refill is visible to a
+    captured graph replay."""
+    from vllm import _custom_ops as ops
+    from vllm.models.common.ops.draft_context_kv import store_context_kv
+
+    torch.manual_seed(42)
+    rows, layers, heads, dim, page = 64, 3, 2, 128, 16
+    kv = torch.randn(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(layers, dim, device="cuda", dtype=kv.dtype)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    angles = torch.randn(rows, dim // 2, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), -1).to(kv.dtype)
+    ratios = torch.tensor(
+        [0.504608, 0.504608, 0.603687, 0.603687, 1.0, 1.0],
+        device="cuda",
+        dtype=torch.float32,
+    )
+    ones = torch.ones_like(ratios)
+    slots = positions.flip(0).contiguous()
+    slots[1::3] = -1
+    valid = slots >= 0
+    ids = slots[valid]
+    shape = ((rows + page - 1) // page, layers, heads, page, 2 * dim)
+    storage = torch.zeros(shape, device="cuda", dtype=kv.dtype)
+    sentinel = torch.randn(shape, device="cuda", dtype=kv.dtype)
+    ptrs = torch.tensor([c.data_ptr() for c in storage.unbind(1)], device="cuda")
+
+    def invalid_view(t):
+        return t.view(-1, 2 * dim)[~valid.repeat_interleave(2 * dim)]
+
+    def run(ratio_tensor):
+        store_context_kv(
+            kv,
+            weight,
+            positions,
+            rope,
+            ptrs,
+            slots,
+            storage[:, 0],
+            1e-6,
+            ratios=ratio_tensor,
+        )
+
+    def reference(ratio_tensor, out):
+        staged = kv.permute(2, 1, 0, 3, 4).contiguous()
+        keys = torch.empty_like(staged[0])
+        for layer in range(layers):
+            key = staged[0][layer].float() * ratio_tensor[2 * layer]
+            key = (
+                key
+                * torch.rsqrt((key * key).mean(-1, keepdim=True) + 1e-6)
+                * weight[layer].float()
+            )
+            keys[layer] = key
+        ops.rotary_embedding(
+            positions.repeat(layers),
+            keys.view(layers * rows, -1),
+            None,
+            dim,
+            rope,
+            True,
+        )
+        values = staged[1].float() * ratio_tensor[1::2][:, None, None, None]
+        out.zero_()
+        for layer in range(layers):
+            out[ids // page, layer, :, ids % page, :dim] = keys[layer][valid].to(
+                kv.dtype
+            )
+            out[ids // page, layer, :, ids % page, dim:] = values[layer][valid].to(
+                kv.dtype
+            )
+
+    # Ones must be bit-identical to the no-ratio path.
+    storage.copy_(sentinel)
+    run(None)
+    no_ratio = storage.clone()
+    storage.copy_(sentinel)
+    run(ones)
+    assert torch.equal(storage, no_ratio)
+
+    # Real ratios: K matches the staged reference at BF16 granularity, V is
+    # bitwise (one FP32 multiply plus one cache rounding), sentinels survive.
+    expected = torch.zeros(shape, device="cuda", dtype=kv.dtype)
+    reference(ratios, expected)
+    storage.copy_(sentinel)
+    run(ratios)
+    eager = storage.clone()
+    torch.testing.assert_close(
+        storage[..., :dim], expected[..., :dim], rtol=0.01, atol=0.015625
+    )
+    assert torch.equal(storage[..., dim:], expected[..., dim:])
+    assert torch.equal(invalid_view(storage), invalid_view(sentinel))
+
+    # Captured graph: replay must equal the eager run bitwise.
+    storage.copy_(sentinel)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(ratios)
+    graph.replay()
+    torch.testing.assert_close(storage, eager, rtol=0, atol=0)
+
+    # In-place refill (as `refill_derived` does on reload) with the same
+    # captured graph must be visible on replay.
+    ratios.mul_(2.0)
+    reference(ratios, expected)
+    storage.copy_(sentinel)
+    run(ratios)
+    eager.copy_(storage)
+    storage.copy_(sentinel)
+    graph.replay()
+    torch.testing.assert_close(storage, eager, rtol=0, atol=0)
+
+
 def test_selector_edges_match_sequential_reference():
     torch.manual_seed(1)
     batch, steps, top_k, rank = 2, 4, 3, 5
@@ -1183,6 +1301,8 @@ def test_nvfp4_fused_context_kv_tee_sharding_rescaling_and_reload():
         _context_kv_offsets=[0, 2 * kv_size, 4 * kv_size],
         _context_kv_ws2={},
         _context_kv_input_scale=None,
+        _context_kv_ratio_mode=False,
+        _context_kv_ratios=None,
     )
     model._load_context_kv = MethodType(DFlashQwen3Model._load_context_kv, model)
 
@@ -1259,3 +1379,394 @@ def test_nvfp4_fused_context_kv_tee_sharding_rescaling_and_reload():
     DFlashQwen3Model._finalize_nvfp4_context_kv_scales(model)
     assert proj.weight_scale_2.item() == 0.0
     assert proj.input_scale.item() == pytest.approx(0.10)
+
+
+def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
+    """Ratio mode keeps the original E4M3 block-scale bytes and the fused
+    global `g_max` scale, publishing `g_shard / g_max` ratios in the packed
+    row order; reloads refill the owned storage in place; invalid metadata,
+    zero maxima and non-ratio mode fall back to the folded representation."""
+    from torch import nn
+
+    from vllm.model_executor.models.qwen3_dflash import (
+        DFlashQwen3Model,
+        _load_context_kv_rows,
+    )
+
+    num_layers, kv_size, tp_size, tp_rank, k_groups = 2, 4, 2, 1, 2
+    total_out = num_layers * 2 * kv_size
+    proj = nn.Module()
+    proj.weight = nn.Parameter(
+        torch.zeros((total_out, k_groups * 8), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    proj.weight_scale = nn.Parameter(
+        torch.zeros((total_out, k_groups), dtype=torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    proj.weight_scale_2 = nn.Parameter(
+        torch.zeros((1,), dtype=torch.float32), requires_grad=False
+    )
+    proj.input_scale = nn.Parameter(
+        torch.zeros((1,), dtype=torch.float32), requires_grad=False
+    )
+    proj.weight.weight_loader = _load_context_kv_rows
+    proj.weight_scale.weight_loader = _load_context_kv_rows
+
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                kv_size=kv_size,
+                qkv_proj=SimpleNamespace(tp_rank=tp_rank, num_kv_head_replicas=1),
+            )
+        )
+        for _ in range(num_layers)
+    ]
+    model = SimpleNamespace(
+        hf_to_vllm_mapper=DFlashQwen3Model.hf_to_vllm_mapper,
+        layers=layers,
+        _context_kv_proj=proj,
+        _context_kv_is_nvfp4=True,
+        _context_kv_ratio_mode=True,
+        _context_kv_offsets=[0, 2 * kv_size, 4 * kv_size],
+        _context_kv_ws2={},
+        _context_kv_input_scale=None,
+        _context_kv_ratios=None,
+    )
+    model._load_context_kv = MethodType(DFlashQwen3Model._load_context_kv, model)
+    model._finalize_nvfp4_context_kv_scales = MethodType(
+        DFlashQwen3Model._finalize_nvfp4_context_kv_scales, model
+    )
+    model._valid_context_kv_ws2 = MethodType(
+        DFlashQwen3Model._valid_context_kv_ws2, model
+    )
+    model._publish_context_kv_ratios = MethodType(
+        DFlashQwen3Model._publish_context_kv_ratios, model
+    )
+
+    shard_ws2 = {
+        (0, "k"): 0.00016,
+        (0, "v"): 0.00024,
+        (1, "k"): 0.00032,
+        (1, "v"): 0.00020,
+    }
+    shard_in_scale = {(0, "k"): 0.25, (0, "v"): 0.50, (1, "k"): 0.75, (1, "v"): 0.40}
+    expected_w = torch.zeros((total_out, k_groups * 8), dtype=torch.uint8)
+    expected_ws = torch.zeros((total_out, k_groups), dtype=torch.float8_e4m3fn)
+
+    gen = torch.Generator().manual_seed(42)
+    weights: list[tuple[str, torch.Tensor]] = []
+    for li in range(num_layers):
+        layer_prefix = "midlayer" if li == 0 else f"layers.{li}"
+        for sid in ("k", "v"):
+            off = model._context_kv_offsets[li] + (kv_size if sid == "v" else 0)
+            w_full = torch.randint(
+                0,
+                256,
+                (tp_size * kv_size, k_groups * 8),
+                dtype=torch.uint8,
+                generator=gen,
+            )
+            ws_full = (
+                torch.empty((tp_size * kv_size, k_groups), dtype=torch.float32)
+                .uniform_(1.0, 16.0, generator=gen)
+                .to(torch.float8_e4m3fn)
+            )
+            r0 = tp_rank * kv_size
+            expected_w[off : off + kv_size] = w_full[r0 : r0 + kv_size]
+            expected_ws[off : off + kv_size] = ws_full[r0 : r0 + kv_size]
+            p_base = f"{layer_prefix}.self_attn.{sid}_proj"
+            weights.extend(
+                [
+                    (f"{p_base}.weight", w_full),
+                    (f"{p_base}.weight_scale", ws_full),
+                    (
+                        f"{p_base}.weight_scale_2",
+                        torch.tensor(shard_ws2[(li, sid)], dtype=torch.float32),
+                    ),
+                    (
+                        f"{p_base}.input_scale",
+                        torch.tensor([shard_in_scale[(li, sid)]], dtype=torch.float32),
+                    ),
+                ]
+            )
+
+    list(DFlashQwen3Model._tee_context_kv(model, weights))
+    model._finalize_nvfp4_context_kv_scales()
+
+    # Original E4M3 block-scale bytes survive byte for byte; one global scale.
+    torch.testing.assert_close(proj.weight.data, expected_w)
+    assert proj.weight_scale.dtype == torch.float8_e4m3fn
+    assert torch.equal(proj.weight_scale.data, expected_ws)
+    assert proj.weight_scale_2.item() == pytest.approx(max(shard_ws2.values()))
+    assert proj.input_scale.item() == pytest.approx(0.75)
+
+    # Ratios in the packed row order: per layer K then V.
+    ws2_max = max(shard_ws2.values())
+    expected_ratios = torch.tensor(
+        [
+            shard_ws2[(0, "k")] / ws2_max,
+            shard_ws2[(0, "v")] / ws2_max,
+            shard_ws2[(1, "k")] / ws2_max,
+            shard_ws2[(1, "v")] / ws2_max,
+        ],
+        dtype=torch.float32,
+    )
+    assert isinstance(model._context_kv_ratios, torch.Tensor)
+    torch.testing.assert_close(model._context_kv_ratios, expected_ratios)
+    first_ratios = model._context_kv_ratios
+
+    # Reload with changed scales refills the owned storage in place.
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    changed = {
+        (0, "k"): 0.00010,
+        (0, "v"): 0.00012,
+        (1, "k"): 0.00032,
+        (1, "v"): 0.00028,
+    }
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in changed.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is first_ratios  # same object, same storage
+    torch.testing.assert_close(
+        model._context_kv_ratios,
+        torch.tensor(
+            [
+                changed[(0, "k")] / ws2_max,
+                changed[(0, "v")] / ws2_max,
+                1.0,  # changed[(1, "k")] == ws2_max
+                changed[(1, "v")] / ws2_max,
+            ],
+            dtype=torch.float32,
+        ),
+    )
+    # Block scales remain the original bytes across reloads.
+    assert torch.equal(proj.weight_scale.data, expected_ws)
+
+    # Reload with the original scales restores the original ratio values in
+    # the same storage.
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in shard_ws2.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is first_ratios
+    torch.testing.assert_close(model._context_kv_ratios, expected_ratios)
+
+    # A zero maximum takes the existing zero-scale path and resets ratios.
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(0.0)),
+                ("layers.0.self_attn.v_proj.weight_scale_2", torch.tensor(0.0)),
+                ("layers.1.self_attn.k_proj.weight_scale_2", torch.tensor(0.0)),
+                ("layers.1.self_attn.v_proj.weight_scale_2", torch.tensor(0.0)),
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert proj.weight_scale_2.item() == 0.0
+    assert model._context_kv_ratios is None
+
+    # A subsequent positive reload rebuilds ratios (fresh storage).
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in shard_ws2.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is not None
+    torch.testing.assert_close(model._context_kv_ratios, expected_ratios)
+
+    # Partial-zero scales (max positive) keep ratio mode with a zero ratio
+    # for the zeroed shard only.
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    partial = dict(shard_ws2)
+    partial[(1, "v")] = 0.0
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in partial.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is not None
+    assert model._context_kv_ratios[3].item() == 0.0
+    assert torch.equal(proj.weight_scale.data, expected_ws)
+
+    # Non-ratio mode keeps the historical fold, applied to the original
+    # bytes.
+    proj.weight_scale.data.copy_(expected_ws)
+    model._context_kv_ratio_mode = False
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in shard_ws2.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is None
+    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
+    actual_eff = proj.weight_scale.float() * proj.weight_scale_2.float()
+    expected_eff = torch.zeros((total_out, k_groups), dtype=torch.float32)
+    for li in range(num_layers):
+        for sid in ("k", "v"):
+            off = model._context_kv_offsets[li] + (kv_size if sid == "v" else 0)
+            expected_eff[off : off + kv_size] = (
+                expected_ws[off : off + kv_size].float() * shard_ws2[(li, sid)]
+            )
+    torch.testing.assert_close(actual_eff, expected_eff, rtol=0.07, atol=1e-7)
+
+    # Incomplete metadata with ratio mode on is rejected: ratios drop, the
+    # folded representation is used (block scales change).
+    proj.weight_scale.data.copy_(expected_ws)
+    model._context_kv_ratio_mode = True
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(0.00016)),
+                ("layers.0.self_attn.v_proj.weight_scale_2", torch.tensor(0.00024)),
+                ("layers.1.self_attn.k_proj.weight_scale_2", torch.tensor(0.00032)),
+                # (1, "v") missing -> incomplete
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is None
+    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
+    assert not torch.equal(proj.weight_scale.data, expected_ws)  # folded
+
+    # Nonfinite metadata is rejected the same way; the historical fold then
+    # propagates the checkpoint's garbage (garbage in, garbage out), so this
+    # stays the last phase.
+    proj.weight_scale.data.copy_(expected_ws)
+    model._context_kv_ws2.clear()
+    model._context_kv_input_scale = None
+    nonfinite = dict(shard_ws2)
+    nonfinite[(1, "v")] = float("nan")
+    list(
+        DFlashQwen3Model._tee_context_kv(
+            model,
+            [
+                (
+                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                    torch.tensor(v, dtype=torch.float32),
+                )
+                for (li, sid), v in nonfinite.items()
+            ],
+        )
+    )
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is None
+    assert proj.weight_scale_2.item() == pytest.approx(0.00032)
+
+
+def test_nvfp4_context_kv_ratio_eligibility_guards():
+    """The corrected scale representation is opted in only for the pinned
+    bias-free serialized W4A16 draft on TP1 with BF16 activations and KV."""
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4Config,
+    )
+    from vllm.model_executor.models.qwen3_dflash import (
+        DFlashQwen3Model,
+        _is_nvfp4_context_kv_linear,
+    )
+
+    cfg = ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
+    )
+
+    def attn(kv_dtype, bias):
+        return SimpleNamespace(
+            attn=SimpleNamespace(kv_cache_dtype=kv_dtype),
+            qkv_proj=SimpleNamespace(
+                bias=None if bias is None else object(),
+                quant_config=cfg,
+                quant_method=object(),
+            ),
+        )
+
+    def vllm_config(tp, dtype):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+            model_config=SimpleNamespace(dtype=dtype),
+        )
+
+    layers = [attn("bfloat16", None), attn("bfloat16", None)]
+    assert DFlashQwen3Model.__new__(DFlashQwen3Model)._can_correct_nvfp4_shard_scales(
+        layers, vllm_config(1, torch.bfloat16)
+    )
+    assert not DFlashQwen3Model.__new__(
+        DFlashQwen3Model
+    )._can_correct_nvfp4_shard_scales(layers, vllm_config(2, torch.bfloat16))
+    assert not DFlashQwen3Model.__new__(
+        DFlashQwen3Model
+    )._can_correct_nvfp4_shard_scales(layers, vllm_config(1, torch.float16))
+    assert not DFlashQwen3Model.__new__(
+        DFlashQwen3Model
+    )._can_correct_nvfp4_shard_scales(
+        [attn("fp8", None)], vllm_config(1, torch.bfloat16)
+    )
+    assert not DFlashQwen3Model.__new__(
+        DFlashQwen3Model
+    )._can_correct_nvfp4_shard_scales(
+        [attn("bfloat16", object())], vllm_config(1, torch.bfloat16)
+    )
+    assert not DFlashQwen3Model.__new__(
+        DFlashQwen3Model
+    )._can_correct_nvfp4_shard_scales([], vllm_config(1, torch.bfloat16))
+
+    # The serialized/NVFP4 gate lives in `_is_nvfp4_context_kv_linear`, which
+    # decides whether a fused NVFP4 projection exists at all.
+    assert _is_nvfp4_context_kv_linear(attn("bfloat16", None).qkv_proj)
