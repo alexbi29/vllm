@@ -339,6 +339,9 @@ def _make_oow_ctx_skip_speculator(
     speculator_type: str,
     enable_prefix_caching: bool,
     retention_interval: int | None,
+    kv_transfer_config=None,
+    hf_config_overrides=None,
+    prefill_context_parallel_size=1,
 ):
     from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -367,22 +370,33 @@ def _make_oow_ctx_skip_speculator(
 
     monkeypatch.setattr(DraftModelSpeculator, "__init__", init_base)
 
+    overrides = dict(hf_config_overrides or {})
+    dflash_overrides = overrides.pop("dflash_config", {})
     draft_hf_config = SimpleNamespace(
-        sliding_window=2048,
-        layer_types=["sliding_attention"],
-        num_hidden_layers=1,
-        is_causal=True,
-        dflash_config={"mask_token_id": 0, "selector_top_k": 3},
+        sliding_window=overrides.pop("sliding_window", 2048),
+        layer_types=overrides.pop("layer_types", ["sliding_attention"]),
+        num_hidden_layers=overrides.pop("num_hidden_layers", 1),
+        is_causal=overrides.pop("is_causal", True),
+        dflash_config={"mask_token_id": 0, "selector_top_k": 3, **dflash_overrides},
+        **overrides,
     )
     draft_model_config = SimpleNamespace(hf_config=draft_hf_config, dtype=torch.float32)
     speculative_config = SimpleNamespace(
         draft_model_config=draft_model_config,
         prefill_context_kv_only=False,
         num_speculative_tokens=2,
+        draft_enable_eplb=False,
+        enable_adaptive_verification=False,
     )
     speculative_config.speculator_config = config_cls(speculative_config)
     vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=prefill_context_parallel_size,
+            decode_context_parallel_size=1,
+            enable_eplb=False,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+        ),
         speculative_config=speculative_config,
         cache_config=SimpleNamespace(
             block_size=64,
@@ -390,6 +404,7 @@ def _make_oow_ctx_skip_speculator(
             prefix_cache_retention_interval=retention_interval,
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=None),
+        kv_transfer_config=kv_transfer_config,
     )
     return speculator_cls(vllm_config, torch.device("cpu"))
 
@@ -418,6 +433,85 @@ def test_oow_ctx_skip_disabled_for_prefix_caching(
             spec._needed_eager_ctx_slices(SimpleNamespace(has_prefill=True), 0, 1)
             is None
         )
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dflash2"])
+@pytest.mark.parametrize("with_transfer", [False, True])
+def test_oow_ctx_skip_disabled_for_kv_transfer(
+    monkeypatch, speculator_type, with_transfer
+):
+    transfer = (
+        SimpleNamespace(kv_connector="OffloadingConnector") if with_transfer else None
+    )
+    spec = _make_oow_ctx_skip_speculator(
+        monkeypatch,
+        speculator_type,
+        False,
+        0,
+        kv_transfer_config=transfer,
+    )
+
+    assert spec._ctx_skip_retention_interval == (None if with_transfer else 0)
+    if with_transfer:
+        assert (
+            spec._needed_eager_ctx_slices(SimpleNamespace(has_prefill=True), 0, 1)
+            is None
+        )
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dflash2"])
+@pytest.mark.parametrize(
+    "hf_config_overrides",
+    [
+        {"dflash_config": {"swa_window_size": 4096}},
+        {
+            "layer_types": None,
+            "dflash_config": {"use_swa": True, "swa_window_size": 4096},
+        },
+    ],
+)
+def test_oow_ctx_skip_uses_model_window_override(
+    monkeypatch, speculator_type, hf_config_overrides
+):
+    spec = _make_oow_ctx_skip_speculator(
+        monkeypatch,
+        speculator_type,
+        False,
+        0,
+        hf_config_overrides=hf_config_overrides,
+    )
+
+    assert spec._ctx_skip_window == 4096
+
+
+def test_oow_ctx_skip_requires_every_layer_to_be_windowed(monkeypatch):
+    spec = _make_oow_ctx_skip_speculator(
+        monkeypatch,
+        "dflash",
+        False,
+        0,
+        hf_config_overrides={
+            "num_hidden_layers": 2,
+            "layer_types": ["sliding_attention", "full_attention"],
+        },
+    )
+
+    assert spec._ctx_skip_window == 0
+    assert spec._ctx_skip_retention_interval is None
+
+
+def test_oow_ctx_skip_guard_disabled_with_pcp(monkeypatch):
+    spec = _make_oow_ctx_skip_speculator(
+        monkeypatch,
+        "dflash",
+        False,
+        0,
+        prefill_context_parallel_size=2,
+    )
+
+    assert spec._ctx_skip_window == 0
+    assert spec._ctx_skip_retention_interval is None
+    assert not spec.requires_non_causal
 
 
 def test_oow_ctx_skip_mixed_batch_and_graph_overflow_offset():
