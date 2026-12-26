@@ -9,6 +9,7 @@ import torch
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends import flash_attn
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.worker.gpu import attn_utils
 
 
 def _impl(**overrides):
@@ -52,16 +53,16 @@ def _config():
     )
 
 
-def _spec():
+def _spec(block_size=64):
     return AttentionSpec(
-        block_size=64,
+        block_size=block_size,
         num_kv_heads=2,
         head_size=128,
         dtype=torch.bfloat16,
     )
 
 
-def _probe(monkeypatch, impls):
+def _probe(monkeypatch, impls, block_size=64, draft_indices=()):
     monkeypatch.setattr(flash_attn.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
         flash_attn.current_platform,
@@ -77,11 +78,14 @@ def _probe(monkeypatch, impls):
         flash_attn,
         "get_layers_from_vllm_config",
         lambda _config, _type, _names=None: {
-            str(index): SimpleNamespace(impl=impl) for index, impl in enumerate(impls)
+            str(index): SimpleNamespace(
+                impl=impl, is_draft_layer=index in draft_indices
+            )
+            for index, impl in enumerate(impls)
         },
     )
     return flash_attn.FlashAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(
-        _config(), _spec()
+        _config(), _spec(block_size)
     )
 
 
@@ -112,6 +116,51 @@ def test_ineligible_sm120_splitkv_bound(monkeypatch, overrides):
 
 def test_all_matching_layers_must_be_eligible(monkeypatch):
     assert _probe(monkeypatch, [_impl(), _impl(logits_soft_cap=30)]) is None
+
+
+def test_draft_layers_are_excluded(monkeypatch):
+    eligible = _impl()
+    ineligible = _impl(logits_soft_cap=30)
+    assert _probe(monkeypatch, [eligible, ineligible], draft_indices={1}) == 16
+    assert _probe(monkeypatch, [ineligible, eligible], draft_indices={1}) is None
+    assert _probe(monkeypatch, [ineligible], draft_indices={0}) is None
+
+
+def test_non_power_of_two_page_is_rejected(monkeypatch):
+    assert _probe(monkeypatch, [_impl()], block_size=48) is None
+
+
+def test_power_of_two_page_is_allowed(monkeypatch):
+    assert _probe(monkeypatch, [_impl()], block_size=16) == 16
+
+
+def test_unsupported_backend_uses_effective_builder_spec(monkeypatch):
+    seen = {}
+
+    class Builder:
+        kv_cache_spec = _spec(block_size=16)
+
+        def get_cudagraph_support(self, _config, _spec):
+            return AttentionCGSupport.UNIFORM_BATCH
+
+        def get_varlen_cudagraph_max_query_len(self, _config, spec):
+            seen["block_size"] = spec.block_size
+            return 16
+
+    group = SimpleNamespace(
+        kv_cache_spec=_spec(block_size=48),
+        layer_names=["target"],
+        backend=SimpleNamespace(__name__="TestBackend"),
+        get_metadata_builder=lambda _index: Builder(),
+    )
+    monkeypatch.setattr(
+        attn_utils, "groups_with_metadata_builders", lambda groups: groups
+    )
+    result = attn_utils.get_varlen_cudagraph_unsupported_backend(
+        [[group]], _config(), 16
+    )
+    assert result is None
+    assert seen["block_size"] == 16
 
 
 def test_no_registered_layers_does_not_advertise_support(monkeypatch):
