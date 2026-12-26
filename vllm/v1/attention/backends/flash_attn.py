@@ -823,6 +823,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             or vllm_config.parallel_config.decode_context_parallel_size > 1
             or not isinstance(kv_cache_spec, AttentionSpec)
             or kv_cache_spec.head_size != 128
+            or kv_cache_spec.block_size < 16
+            or (kv_cache_spec.block_size & (kv_cache_spec.block_size - 1)) != 0
             or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
             or kv_cache_spec.dtype not in (torch.bfloat16, torch.float16)
             or not 2 <= max_query_len <= SM120_SPLITKV_MAX_QUERY_LEN
@@ -832,6 +834,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         impls = [
             impl
             for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
+            if not getattr(layer, "is_draft_layer", False)
             for impl in layer.impl.get_impl_variants()
             if isinstance(impl, FlashAttentionImpl)
         ]

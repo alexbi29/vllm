@@ -415,7 +415,9 @@ def get_varlen_cudagraph_unsupported_backend(
                 # NEVER means never, whatever an inherited override says.
                 None
                 if support == AttentionCGSupport.NEVER
-                else builder.get_varlen_cudagraph_max_query_len(vllm_config, spec)
+                else builder.get_varlen_cudagraph_max_query_len(
+                    vllm_config, getattr(builder, "kv_cache_spec", spec)
+                )
             )
             if bound is None or bound < max_query_len:
                 return group.backend.__name__, bound
