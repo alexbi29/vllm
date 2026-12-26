@@ -258,6 +258,21 @@ def _resolve_layer_attention(
     return sliding_window, _dflash_layer_causal(config, layer_idx)
 
 
+def dflash_get_sliding_windows(config: Qwen3Config) -> list[int] | None:
+    """Resolve every draft layer's window, or return None for full attention.
+
+    Callers must not assume one window covers all layers when any layer is
+    full-attention; the largest resolved window is the safe retention bound.
+    """
+    windows = []
+    for layer_idx in range(config.num_hidden_layers):
+        window, _ = _resolve_layer_attention(config, layer_idx)
+        if window is None:
+            return None
+        windows.append(int(window))
+    return windows
+
+
 def dflash_qknorm_rope_kv_insert(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,

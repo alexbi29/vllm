@@ -95,24 +95,22 @@ class DFlashSpeculator(DraftModelSpeculator):
             and type(self).prepare_context_anchor
             is DFlashSpeculator.prepare_context_anchor
         ):
-            draft_hf = self.draft_model_config.hf_config
-            sw = getattr(draft_hf, "sliding_window", None)
-            layer_types = getattr(draft_hf, "layer_types", None)
-            all_swa = (
-                sw is not None
-                and int(sw) > 0
-                and (
-                    layer_types is None
-                    or all(lt == "sliding_attention" for lt in layer_types)
-                )
+            from vllm.model_executor.models.qwen3_dflash import (
+                dflash_get_sliding_windows,
             )
-            if all_swa:
-                self._ctx_skip_window = int(sw)
+
+            draft_hf = self.draft_model_config.hf_config
+            windows = dflash_get_sliding_windows(draft_hf)
+            if windows and all(window > 0 for window in windows):
+                self._ctx_skip_window = max(windows)
                 cache_cfg = vllm_config.cache_config
-                # The slicer does not preserve semantic prefix-cache boundaries;
-                # disable it for every prefix-caching configuration.
+                kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+                # Semantic prefix-cache and external-transfer boundaries are not
+                # preserved by the slicer, so disable it for those configurations.
                 self._ctx_skip_retention_interval = (
-                    None if cache_cfg.enable_prefix_caching else 0
+                    None
+                    if cache_cfg.enable_prefix_caching or kv_transfer_config is not None
+                    else 0
                 )
 
         self.hidden_states = torch.zeros(

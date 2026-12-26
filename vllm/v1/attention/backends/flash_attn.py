@@ -811,10 +811,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # FA2 plans from the host query length, but on SM12x every multi-token
-        # decode of these layers runs sm120_swa_gqa_splitkv_attention, which
-        # reads each request's length from the device query_start_loc. Keep in
-        # step with FlashAttentionImpl._can_use_sm120_swa_splitkv.
+        # FA2 plans from the host query length, but on SM12x eligible layers
+        # run sm120_swa_gqa_splitkv_attention, which reads request lengths from
+        # the device query_start_loc. Require every registered variant to have
+        # passed the implementation's own eligibility check.
         max_query_len = max_decode_query_len(vllm_config)
         if (
             cls._cudagraph_support == AttentionCGSupport.ALWAYS
@@ -826,6 +826,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
             or kv_cache_spec.dtype not in (torch.bfloat16, torch.float16)
             or not 2 <= max_query_len <= SM120_SPLITKV_MAX_QUERY_LEN
+        ):
+            return None
+
+        impls = [
+            impl
+            for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
+            for impl in layer.impl.get_impl_variants()
+            if isinstance(impl, FlashAttentionImpl)
+        ]
+        if not impls or not all(
+            getattr(impl, "_can_use_sm120_swa_splitkv", False) for impl in impls
         ):
             return None
         return max_query_len
