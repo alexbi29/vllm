@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -330,6 +332,92 @@ def test_oow_ctx_skip_retention_interval_and_window_guards():
         )
         is None
     )
+
+
+def _make_oow_ctx_skip_speculator(
+    monkeypatch,
+    speculator_type: str,
+    enable_prefix_caching: bool,
+    retention_interval: int | None,
+):
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    config_cls = DFlashSpeculatorConfig
+    speculator_cls = DFlashSpeculator
+    if speculator_type == "dflash2":
+        from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+            DFlash2SpeculatorConfig,
+        )
+        from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+            DFlash2Speculator,
+        )
+
+        config_cls = DFlash2SpeculatorConfig
+        speculator_cls = DFlash2Speculator
+
+    def init_base(self, vllm_config, device):
+        self.draft_model_config = vllm_config.speculative_config.draft_model_config
+        self.max_num_reqs = 2
+        self.max_num_tokens = 16
+        self.num_speculative_steps = 2
+        self.hidden_size = 4
+        self.dcp_size = 1
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", init_base)
+
+    draft_hf_config = SimpleNamespace(
+        sliding_window=2048,
+        layer_types=["sliding_attention"],
+        num_hidden_layers=1,
+        is_causal=True,
+        dflash_config={"mask_token_id": 0, "selector_top_k": 3},
+    )
+    draft_model_config = SimpleNamespace(hf_config=draft_hf_config, dtype=torch.float32)
+    speculative_config = SimpleNamespace(
+        draft_model_config=draft_model_config,
+        prefill_context_kv_only=False,
+        num_speculative_tokens=2,
+    )
+    speculative_config.speculator_config = config_cls(speculative_config)
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        speculative_config=speculative_config,
+        cache_config=SimpleNamespace(
+            block_size=64,
+            enable_prefix_caching=enable_prefix_caching,
+            prefix_cache_retention_interval=retention_interval,
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+    )
+    return speculator_cls(vllm_config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dflash2"])
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "retention_interval", "expected"),
+    [
+        (False, 0, 0),
+        (False, None, 0),
+        (True, 0, None),
+        (True, 4096, None),
+        (True, None, None),
+    ],
+)
+def test_oow_ctx_skip_disabled_for_prefix_caching(
+    monkeypatch, speculator_type, enable_prefix_caching, retention_interval, expected
+):
+    spec = _make_oow_ctx_skip_speculator(
+        monkeypatch, speculator_type, enable_prefix_caching, retention_interval
+    )
+
+    assert spec._ctx_skip_retention_interval == expected
+    if enable_prefix_caching:
+        assert (
+            spec._needed_eager_ctx_slices(SimpleNamespace(has_prefill=True), 0, 1)
+            is None
+        )
 
 
 def test_oow_ctx_skip_mixed_batch_and_graph_overflow_offset():
