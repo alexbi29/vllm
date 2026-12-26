@@ -1731,28 +1731,75 @@ def test_nvfp4_fused_context_kv_ratio_mode_preserves_block_scales():
     model._context_kv_input_scale = None
     nonfinite = dict(shard_ws2)
     nonfinite[(1, "v")] = float("nan")
-    list(
-        DFlashQwen3Model._tee_context_kv(
-            model,
-            [
-                (
-                    f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
-                    torch.tensor(v, dtype=torch.float32),
-                )
-                for (li, sid), v in nonfinite.items()
-            ],
+    with pytest.raises(ValueError, match="finite"):
+        list(
+            DFlashQwen3Model._tee_context_kv(
+                model,
+                [
+                    (
+                        f"layers.{li}.self_attn.{sid}_proj.weight_scale_2",
+                        torch.tensor(v, dtype=torch.float32),
+                    )
+                    for (li, sid), v in nonfinite.items()
+                ],
+            )
         )
-    )
-    with pytest.raises(ValueError, match="refusing to publish"):
         model._finalize_nvfp4_context_kv_scales()
     assert model._context_kv_ratios is before_ratios
     assert torch.equal(model._context_kv_ratios, before_values)
     assert proj.weight_scale_2.item() == before_ws2
 
+    # Completely missing metadata is also rejected when ratios are enabled;
+    # it must not silently retain a previous ratio allocation.
+    model._context_kv_ws2.clear()
+    with pytest.raises(ValueError, match="missing"):
+        model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is before_ratios
+    assert torch.equal(model._context_kv_ratios, before_values)
+
+    # A multi-element global scale is malformed, not a scalar to truncate.
+    model._context_kv_ws2.clear()
+    with pytest.raises(ValueError, match="floating-point scalar"):
+        list(
+            DFlashQwen3Model._tee_context_kv(
+                model,
+                [
+                    (
+                        "layers.0.self_attn.k_proj.weight_scale_2",
+                        torch.tensor([0.1, 0.2]),
+                    )
+                ],
+            )
+        )
+    assert model._context_kv_ratios is before_ratios
+    assert torch.equal(model._context_kv_ratios, before_values)
+
+    # Duplicate metadata is rejected instead of silently overwriting a shard.
+    model._context_kv_ws2.clear()
+    with pytest.raises(ValueError, match="duplicate"):
+        list(
+            DFlashQwen3Model._tee_context_kv(
+                model,
+                [
+                    ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(0.1)),
+                    ("layers.0.self_attn.k_proj.weight_scale_2", torch.tensor(0.2)),
+                ],
+            )
+        )
+    assert model._context_kv_ratios is before_ratios
+    assert torch.equal(model._context_kv_ratios, before_values)
+
+    # Explicit dummy loads have no checkpoint metadata and remain supported,
+    # but they clear stale ratios rather than reusing them.
+    model._context_kv_dummy_load = True
+    model._context_kv_ws2.clear()
+    model._finalize_nvfp4_context_kv_scales()
+    assert model._context_kv_ratios is None
+
 
 def test_nvfp4_context_kv_ratio_eligibility_guards():
     """The corrected scale representation is opted in only for the pinned
-    bias-free serialized W4A16 draft on TP1 with BF16 activations and KV."""
+    bias-free serialized W4A16 draft on TP1 with resolved BF16 activations/KV."""
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptNvFp4Config,
     )
@@ -1761,13 +1808,15 @@ def test_nvfp4_context_kv_ratio_eligibility_guards():
         _is_nvfp4_context_kv_linear,
     )
 
-    cfg = ModelOptNvFp4Config(
-        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
-    )
-
-    def attn(kv_dtype, bias):
+    def attn(kv_dtype, bias, *, quant_method="W4A16_NVFP4", resolved=None):
+        cfg = ModelOptNvFp4Config(
+            quant_method=quant_method, is_checkpoint_nvfp4_serialized=True
+        )
+        attention = SimpleNamespace(kv_cache_dtype=kv_dtype)
+        if resolved is not None:
+            attention.kv_cache_torch_dtype = resolved
         return SimpleNamespace(
-            attn=SimpleNamespace(kv_cache_dtype=kv_dtype),
+            attn=attention,
             qkv_proj=SimpleNamespace(
                 bias=None if bias is None else object(),
                 quant_config=cfg,
@@ -1781,30 +1830,38 @@ def test_nvfp4_context_kv_ratio_eligibility_guards():
             model_config=SimpleNamespace(dtype=dtype),
         )
 
+    def eligible(layers, tp=1, dtype=torch.bfloat16):
+        return DFlashQwen3Model.__new__(
+            DFlashQwen3Model
+        )._can_correct_nvfp4_shard_scales(layers, vllm_config(tp, dtype))
+
     layers = [attn("bfloat16", None), attn("bfloat16", None)]
-    assert DFlashQwen3Model.__new__(DFlashQwen3Model)._can_correct_nvfp4_shard_scales(
-        layers, vllm_config(1, torch.bfloat16)
-    )
-    assert not DFlashQwen3Model.__new__(
-        DFlashQwen3Model
-    )._can_correct_nvfp4_shard_scales(layers, vllm_config(2, torch.bfloat16))
-    assert not DFlashQwen3Model.__new__(
-        DFlashQwen3Model
-    )._can_correct_nvfp4_shard_scales(layers, vllm_config(1, torch.float16))
-    assert not DFlashQwen3Model.__new__(
-        DFlashQwen3Model
-    )._can_correct_nvfp4_shard_scales(
-        [attn("fp8", None)], vllm_config(1, torch.bfloat16)
-    )
-    assert not DFlashQwen3Model.__new__(
-        DFlashQwen3Model
-    )._can_correct_nvfp4_shard_scales(
-        [attn("bfloat16", object())], vllm_config(1, torch.bfloat16)
-    )
-    assert not DFlashQwen3Model.__new__(
-        DFlashQwen3Model
-    )._can_correct_nvfp4_shard_scales([], vllm_config(1, torch.bfloat16))
+    assert eligible(layers)
+    assert not eligible(layers, tp=2)
+    assert not eligible(layers, dtype=torch.float16)
+    assert not eligible([attn("fp8", None)])
+    assert not eligible([attn("bfloat16", object())])
+    assert not eligible([])
+
+    # `auto` is resolved by Attention; eligibility must use that resolved dtype,
+    # not the configured string. Both BF16 and non-BF16 resolutions are covered.
+    assert eligible([attn("auto", None, resolved=torch.bfloat16)])
+    assert not eligible([attn("auto", None, resolved=torch.float8_e4m3fn)])
+    assert not eligible([attn("auto", None, resolved=torch.float16)])
+
+    # W4A4 NVFP4 is not the pinned W4A16 representation and must stay legacy.
+    assert not eligible([attn("bfloat16", None, quant_method="NVFP4")])
 
     # The serialized/NVFP4 gate lives in `_is_nvfp4_context_kv_linear`, which
     # decides whether a fused NVFP4 projection exists at all.
     assert _is_nvfp4_context_kv_linear(attn("bfloat16", None).qkv_proj)
+
+
+def test_context_kv_defaults_for_constructor_bypassing_subclass():
+    """Gemma4 DSpark bypasses DFlashQwen3Model.__init__ but inherits its writer."""
+    from vllm.model_executor.models.gemma4_dspark import Gemma4DSparkModel
+
+    model = Gemma4DSparkModel.__new__(Gemma4DSparkModel)
+    assert model._context_kv_ratios is None
+    assert model._context_kv_ratio_mode is False
+    assert model._context_kv_dummy_load is False

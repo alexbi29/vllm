@@ -129,7 +129,7 @@ def test_writer_passes_and_refills_ratios(monkeypatch):
     angles = torch.randn(rows, dim // 2, device="cuda")
     rope = torch.cat((angles.cos(), angles.sin()), -1).to(kv.dtype)
     ratios = torch.tensor([0.5, 0.5, 1.0, 1.0], device="cuda", dtype=torch.float32)
-    slots = positions.contiguous()
+    slots = positions.clone()
     slots[2::4] = -1
     shape = ((rows + page - 1) // page, layers, heads, page, 2 * dim)
     storage = torch.zeros(shape, device="cuda", dtype=kv.dtype)

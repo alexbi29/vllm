@@ -115,6 +115,19 @@ def _load_context_kv_rows(
     )
 
 
+def _context_kv_scalar(weight: torch.Tensor, name: str) -> float:
+    """Validate and read one finite, non-negative NVFP4 scalar scale."""
+    if weight.numel() != 1 or not weight.is_floating_point():
+        raise ValueError(f"{name} must be a floating-point scalar")
+    value = weight.reshape(-1)[0].float()
+    if not torch.isfinite(value).item():
+        raise ValueError(f"{name} must be finite")
+    result = float(value)
+    if result < 0.0:
+        raise ValueError(f"{name} must be non-negative")
+    return result
+
+
 def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
     """Resolve explicit causality before falling back to legacy layer defaults."""
     is_causal = getattr(config, "is_causal", None)
@@ -612,6 +625,11 @@ class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
     # Set after loading (`_build_fused_kv_buffers`).
     _fused_context_kv_writer: ContextKVWriter | None = None
+    # Some subclasses (notably Gemma4 DSpark) bypass this constructor while
+    # inheriting the context writer. Keep the disabled defaults at class level.
+    _context_kv_ratios: torch.Tensor | None = None
+    _context_kv_ratio_mode: bool = False
+    _context_kv_dummy_load: bool = False
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
@@ -731,6 +749,10 @@ class DFlashQwen3Model(nn.Module):
         self._context_kv_input_scale: torch.Tensor | None = None
         self._context_kv_ratios: torch.Tensor | None = None
         self._context_kv_ratio_mode: bool = False
+        self._context_kv_dummy_load = (
+            getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+            == "dummy"
+        )
         if layers_attn and all(
             _is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn
         ):
@@ -820,9 +842,17 @@ class DFlashQwen3Model(nn.Module):
         assert self._context_kv_proj is not None
         if param_name == "weight_scale_2":
             if getattr(self, "_context_kv_is_nvfp4", False):
-                self._context_kv_ws2[(layer_idx, shard_id)] = float(
-                    weight.reshape(-1)[0].item()
-                )
+                if getattr(self, "_context_kv_ratio_mode", False):
+                    key = (layer_idx, shard_id)
+                    if key in self._context_kv_ws2:
+                        raise ValueError(f"duplicate NVFP4 global scale for {key}")
+                    self._context_kv_ws2[key] = _context_kv_scalar(
+                        weight, f"NVFP4 global scale for {key}"
+                    )
+                else:
+                    self._context_kv_ws2[(layer_idx, shard_id)] = float(
+                        weight.reshape(-1)[0].item()
+                    )
             return
         if param_name == "input_scale":
             if getattr(self, "_context_kv_is_nvfp4", False) and (
@@ -862,11 +892,19 @@ class DFlashQwen3Model(nn.Module):
             return False
         if vllm_config.model_config.dtype != torch.bfloat16:
             return False
-        return all(
-            a.qkv_proj.bias is None
-            and getattr(a.attn, "kv_cache_dtype", None) == "bfloat16"
-            for a in layers_attn
-        )
+        for attn in layers_attn:
+            quant_config = getattr(attn.qkv_proj, "quant_config", None)
+            if getattr(quant_config, "quant_method", None) != "W4A16_NVFP4":
+                return False
+            resolved_dtype = getattr(attn.attn, "kv_cache_torch_dtype", None)
+            if resolved_dtype is not None:
+                if resolved_dtype != torch.bfloat16:
+                    return False
+            elif getattr(attn.attn, "kv_cache_dtype", None) != "bfloat16":
+                return False
+            if attn.qkv_proj.bias is not None:
+                return False
+        return True
 
     def _valid_context_kv_ws2(self) -> bool:
         """Whether every K/V shard has one finite, non-negative scale.
@@ -915,11 +953,18 @@ class DFlashQwen3Model(nn.Module):
         so all layers share one `weight_scale_2` (the historical path)."""
         proj = self._context_kv_proj
         assert proj is not None
-        if (
-            self._context_kv_ratio_mode
-            and self._context_kv_ws2
-            and not self._valid_context_kv_ws2()
-        ):
+        ratio_mode = getattr(self, "_context_kv_ratio_mode", False)
+        if ratio_mode and not self._context_kv_ws2:
+            if getattr(self, "_context_kv_dummy_load", False):
+                # Dummy loads have no checkpoint scale metadata. Do not retain
+                # ratios from a previous real load.
+                self._context_kv_ratios = None
+            else:
+                raise ValueError(
+                    "missing NVFP4 context K/V weight_scale_2 metadata; "
+                    "refusing to publish scales"
+                )
+        elif ratio_mode and not self._valid_context_kv_ws2():
             raise ValueError(
                 "incomplete, nonfinite, or negative NVFP4 context K/V "
                 "weight_scale_2 metadata; refusing to publish scales"
@@ -1183,12 +1228,12 @@ class DFlashQwen3Model(nn.Module):
                 self._rope_cos_sin_cache.to(all_kv.dtype),
                 slots,
                 self._rms_norm_eps,
-                self._context_kv_ratios,
+                getattr(self, "_context_kv_ratios", None),
             )
             return
 
         all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
-        ratios = self._context_kv_ratios
+        ratios = getattr(self, "_context_kv_ratios", None)
         if ratios is not None:
             # The fused projection ran with the largest shard scale; correct
             # each shard in FP32 exactly once, K before its norm and V before
