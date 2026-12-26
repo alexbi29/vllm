@@ -744,6 +744,26 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
+    # True for the original short-prefill path, False for FA2 decode.
+    # Mixed batches carry one device flag per request.
+    sm120_global_prefill: bool | torch.Tensor = True
+
+
+def _sm120_global_prefill(cm: CommonAttentionMetadata) -> bool | torch.Tensor:
+    flags = cm.is_prefilling
+    if flags is None:
+        return True
+    flags = flags[: cm.num_reqs]
+    if flags.is_cpu:
+        # FULL decode graphs are captured with all-decode dummy rows.
+        if not flags.any():
+            return False
+        if flags.all():
+            return True
+    if flags.numel() < cm.num_reqs:
+        flags = torch.nn.functional.pad(flags, (0, cm.num_reqs - flags.numel()))
+    return flags.to(cm.query_start_loc.device, non_blocking=True).contiguous()
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -817,10 +837,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> int | None:
-        # FA2 plans from the host query length, but on SM12x eligible layers
-        # run sm120_swa_gqa_splitkv_attention, which reads request lengths from
-        # the device query_start_loc. Require every registered variant to have
-        # passed the implementation's own eligibility check.
+        # Invariant global verification uses FA2 with one split and a fixed
+        # multi-row query bound. Both it and SM120 Split-KV read the actual
+        # request lengths from the device query_start_loc.
         max_query_len = max_decode_query_len(vllm_config)
         if (
             cls._cudagraph_support == AttentionCGSupport.ALWAYS
@@ -945,6 +964,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             }
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
         self.aot_schedule = 3 in fa_versions
+        self.sm120_invariant = (
+            envs.VLLM_BATCH_INVARIANT
+            and 2 in fa_versions
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        )
 
         self.use_doc_segments = any(
             getattr(layer, "doc_range_segments", False) for layer in layers.values()
@@ -1246,6 +1271,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             max_num_splits=max_num_splits,
             causal=causal,
         )
+
+        if self.sm120_invariant and 1 < max_query_len <= SM120_SPLITKV_MAX_QUERY_LEN:
+            attn_metadata.sm120_global_prefill = _sm120_global_prefill(
+                common_attn_metadata
+            )
 
         # Compute mm_prefix range tensor if the batch contains
         # multimodal tokens with bidirectional ranges.  Built for every FA
@@ -1743,9 +1773,18 @@ class FlashAttentionImpl(AttentionImpl):
                 sw = self.sliding_window
                 if causal:
                     is_swa = sw is not None and sw[0] >= 0 and sw[1] <= 0
-                    is_global_verify = max_seqlen_q >= 2 and (
-                        sw is None or (sw[0] < 0 and sw[1] <= 0)
-                    )
+                    is_global = sw is None or (sw[0] < 0 and sw[1] <= 0)
+                    is_global_verify = is_global and max_seqlen_q >= 2
+                    if (
+                        is_global
+                        and max_seqlen_q == 1
+                        and self.batch_invariant_enabled
+                        and seqused_k.shape[0] > 1
+                    ):
+                        # FA2 packs one row per request at a bound of one,
+                        # ignoring empty slots before live requests. Keep
+                        # the FA2 route but use the actual device offsets.
+                        max_seqlen_q = 2
                 else:
                     is_swa = (
                         sw is not None and sw[0] >= 0 and (sw[1] == 0 or sw[1] == sw[0])
@@ -1765,6 +1804,35 @@ class FlashAttentionImpl(AttentionImpl):
                         and page_sz >= 16
                         and (page_sz & (page_sz - 1)) == 0
                     ):
+                        # Use the single-token decoder's FA2 arithmetic for
+                        # verification. Only overwrite short prompt rows with
+                        # Split-KV, using device offsets under adaptive drafting.
+                        request_mask = None
+                        prefill = attn_metadata.sm120_global_prefill
+                        if (
+                            is_global_verify
+                            and prefill is not True
+                            and not getattr(layer, "is_draft_layer", False)
+                        ):
+                            assert flash_attn_varlen_func is not None
+                            flash_attn_varlen_func(
+                                q=query[:num_actual_tokens],
+                                k=key_cache,
+                                v=value_cache,
+                                out=output[:num_actual_tokens],
+                                cu_seqlens_q=cu_seqlens_q,
+                                max_seqlen_q=max_seqlen_q,
+                                seqused_k=seqused_k,
+                                max_seqlen_k=max_seqlen_k,
+                                softmax_scale=self.scale,
+                                causal=True,
+                                block_table=block_table,
+                                num_splits=1,
+                                fa_version=2,
+                            )
+                            if prefill is False:
+                                return output
+                            request_mask = prefill
                         sm120_swa_gqa_splitkv_attention(
                             q=query[:num_actual_tokens],
                             k_cache=key_cache,
@@ -1777,6 +1845,7 @@ class FlashAttentionImpl(AttentionImpl):
                             softmax_scale=self.scale,
                             window_left=sw[0] if is_swa else -1,
                             causal=causal,
+                            request_mask=request_mask,
                             batch_invariant=bool(
                                 self.batch_invariant_enabled
                                 or envs.VLLM_BATCH_INVARIANT
