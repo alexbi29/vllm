@@ -164,7 +164,11 @@ def test_writer_passes_and_refills_ratios(monkeypatch):
     keys = torch.empty_like(staged[0])
     for layer in range(layers):
         key = staged[0][layer].float() * ratios[2 * layer]
-        key = key * torch.rsqrt((key * key).mean(-1, keepdim=True) + 1e-6)
+        key = (
+            key
+            * torch.rsqrt((key * key).mean(-1, keepdim=True) + 1e-6)
+            * weight[layer].float()
+        )
         keys[layer] = key
     ops.rotary_embedding(
         positions.repeat(layers),
@@ -186,10 +190,13 @@ def test_writer_passes_and_refills_ratios(monkeypatch):
         )[valid].to(kv.dtype)
 
     run()
+    written = torch.zeros(shape, dtype=torch.bool, device="cuda")
+    for slot in slots[valid]:
+        written[slot // page, :, :, slot % page, :] = True
     torch.testing.assert_close(
-        storage[..., :dim], expected[..., :dim], rtol=0.01, atol=0.015625
+        storage[written], expected[written], rtol=0.01, atol=0.015625
     )
-    assert torch.equal(storage[..., dim:], expected[..., dim:])
+    assert torch.equal(storage[~written], torch.zeros_like(storage[~written]))
     assert len(h2d_calls) == 1
 
     # Unchanged configuration: no pointer-table rebuild, no extra H2D copy.

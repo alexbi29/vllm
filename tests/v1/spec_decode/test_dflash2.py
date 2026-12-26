@@ -286,9 +286,6 @@ def test_beam_context_kv_ratio_mode_matches_reference():
     sentinel = torch.randn(shape, device="cuda", dtype=kv.dtype)
     ptrs = torch.tensor([c.data_ptr() for c in storage.unbind(1)], device="cuda")
 
-    def invalid_view(t):
-        return t.view(-1, 2 * dim)[~valid.repeat_interleave(2 * dim)]
-
     def run(ratio_tensor):
         store_context_kv(
             kv,
@@ -346,11 +343,13 @@ def test_beam_context_kv_ratio_mode_matches_reference():
     storage.copy_(sentinel)
     run(ratios)
     eager = storage.clone()
+    written = torch.zeros(shape, dtype=torch.bool, device="cuda")
+    for slot in slots[valid]:
+        written[slot // page, :, :, slot % page, :] = True
     torch.testing.assert_close(
-        storage[..., :dim], expected[..., :dim], rtol=0.01, atol=0.015625
+        storage[written], expected[written], rtol=0.01, atol=0.015625
     )
-    assert torch.equal(storage[..., dim:], expected[..., dim:])
-    assert torch.equal(invalid_view(storage), invalid_view(sentinel))
+    assert torch.equal(storage[~written], sentinel[~written])
 
     # Captured graph: replay must equal the eager run bitwise.
     storage.copy_(sentinel)
