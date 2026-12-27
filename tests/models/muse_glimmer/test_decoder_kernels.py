@@ -123,18 +123,25 @@ def test_muse_sandwich_norm(rows: int) -> None:
         assert (a.float() - b.float()).norm() <= 0.001 * b.float().norm()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
-def test_scale6_native_expansion():
-    """Check the optional SM120 extension against the original scale layout."""
+@pytest.fixture
+def scale6_ops():
     from pathlib import Path
 
     from vllm.models.muse_glimmer.nvidia import scale6
 
     if (
-        not current_platform.is_device_capability(120)
+        not current_platform.is_cuda()
+        or not current_platform.is_device_capability(120)
         or not Path(scale6.__file__).with_name("_scale6.so").is_file()
     ):
         pytest.skip("requires the optional Muse SM120 module")
+    return scale6
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+def test_scale6_native_expansion(scale6_ops):
+    """Check the optional SM120 extension against the original scale layout."""
+    scale6 = scale6_ops
     gen = torch.Generator(device="cuda").manual_seed(SEED)
     scales = [
         torch.randint(64, 127, shape, dtype=torch.uint8, device="cuda", generator=gen)
@@ -149,3 +156,36 @@ def test_scale6_native_expansion():
         got = scale6.Scale6MLP(*mask).expand(data)
         for actual, expected in zip(got, scales):
             assert torch.equal(actual.view(torch.uint8), expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+@torch.inference_mode()
+def test_scale6_mlp_dispatch(scale6_ops, default_vllm_config, dist_init):
+    """Compare both sides of the inline cutoff and a partial fallback."""
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+    from vllm.models.muse_glimmer.common.model import MuseGlimmerMLP
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    default_vllm_config.kernel_config.linear_backend_per_quant = {
+        "nvfp4_w4a4": "flashinfer_cutlass"
+    }
+    quant = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+    gen = torch.Generator(device="cuda").manual_seed(SEED)
+    with torch.device("cuda"), set_default_torch_dtype(DTYPE):
+        mlp = MuseGlimmerMLP(6656, 19968, "silu", quant)
+        for proj in (mlp.gate_up_proj, mlp.down_proj):
+            proj.weight.random_(0, 256, generator=gen)
+            proj.weight_scale.view(torch.uint8).random_(70, 100, generator=gen)
+            proj.weight_scale_2.fill_(0.0001)
+            proj.input_scale.fill_(0.005)
+            proj.quant_method.process_weights_after_loading(proj)
+    mlp.down_proj.weight_scale.view(torch.uint8)[0, 0] = 63
+    x = torch.randn(257, 6656, device="cuda", dtype=DTYPE, generator=gen)
+    sizes = [1, 8, 16, 64, 128, 256, 257]
+    expected = [mlp(x[:n]) for n in sizes]
+    scale6_ops.pack_model(torch.nn.ModuleList([torch.nn.ModuleDict({"mlp": mlp})]))
+    assert mlp.scale6.packed == (True, False)
+    for n, ref in zip(sizes, expected):
+        assert torch.isfinite(ref).all() and torch.equal(mlp(x[:n]), ref)
+    with pytest.raises(RuntimeError, match="export"):
+        mlp.state_dict()

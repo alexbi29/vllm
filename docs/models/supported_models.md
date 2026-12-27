@@ -858,6 +858,34 @@ Some models are supported only via the [Transformers modeling backend](#transfor
         --speculative-config '{"method":"dflash","model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant","num_speculative_tokens":15}'
     ```
 
+    **Experimental SM120 scale storage (fork only).** On a source checkout with
+    FlashInfer 0.7.7 and the CUDA 13.5 toolkit, build the optional module once
+    from the repository root. This uses the installed CUTLASS headers in a
+    private build directory. The build checks their hashes and needs GNU
+    `patch`, `nvcc` and the CUDA driver library.
+
+    ```bash
+    MAX_JOBS=1 uv run --active --no-project .venv/bin/python tools/muse_glimmer_scale6/build.py
+    ```
+
+    Run from the same checkout. Append the following options to the command
+    above to use six-bit storage on the target MLP. Omit the scale6 option
+    and restart to return to the standard implementation.
+
+    ```bash
+    --kernel-config.linear_backend_per_quant '{"nvfp4_w4a16":"humming"}' \
+    --kernel-config.muse_glimmer_scale6 true
+    ```
+
+    This path requires the 30B mixed NVFP4 checkpoint, BF16 activations,
+    TP1/PP1, FlashInfer CUTLASS W4A4 and eager or breakable CUDA graphs.
+    It leaves matrices with out-of-range scales in their original format.
+    Up to 256 rows, the kernel unpacks scales in registers. Larger calls
+    use temporary space for the original scales. KV allocation stays fixed
+    when `--kv-cache-memory-bytes` is set. Weight reload, export, sleep,
+    offload, LoRA, batch invariance and overlapping microbatches are unsupported.
+    The module is built locally and is not part of published wheels.
+
     On MI355X, leave the linear backend on `auto` to select the native Glimmer
     NVFP4 kernels. The original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
 
