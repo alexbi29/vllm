@@ -128,3 +128,28 @@ def test_glimmer_output_gate_requires_matching_precision(tmp_path):
     config.parallel_config.tensor_parallel_size = 1
     config.lora_config = LoRAConfig()
     assert not _can_pack_output_gate(config, "model")
+
+
+@pytest.mark.cpu_test
+def test_scale6_round_trip_and_eligibility():
+    """Restore the CUTLASS order, including both row halves and all low bits."""
+    from vllm.config import KernelConfig
+    from vllm.models.muse_glimmer.nvidia.scale6 import pack_scales
+
+    assert not KernelConfig().muse_glimmer_scale6
+    gen = torch.Generator().manual_seed(2906)
+    raw = torch.randint(64, 127, (256, 24), generator=gen, dtype=torch.uint8)
+    dtype = torch.float8_e4m3fn
+    packed = pack_scales(raw.view(dtype))
+    assert packed is not None and packed.nbytes * 4 == raw.nbytes * 3
+    a, b, c = packed.unbind(2)
+    d = (a >> 6) | ((b >> 6) << 2) | ((c >> 6) << 4)
+    words = torch.stack([a, b, c, d], dim=2) & 63
+    restored = words.view(2, 3, 2, 4, 32, 4).transpose(3, 4).reshape_as(raw) | 64
+    assert torch.equal(restored, raw)
+    assert pack_scales(raw) is None
+    assert pack_scales(raw.view(dtype)[:127]) is None
+    assert pack_scales(raw.view(dtype)[:, :20].contiguous()) is None
+    for invalid in (0, 63, 127, 128, 255):
+        raw[-1, -1] = invalid
+        assert pack_scales(raw.view(dtype)) is None

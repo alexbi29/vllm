@@ -490,6 +490,12 @@ class KernelConfig:
     Requires eager execution; CPU count polling cannot be CUDA graph captured.
     """
 
+    muse_glimmer_scale6: bool = False
+    """Use lossless six-bit scale storage in Muse Glimmer 1.5 NVFP4 MLPs.
+    Requires the optional SM120 module, BF16, TP1 and FlashInfer CUTLASS.
+    Weight reload, export and offloading are unsupported.
+    """
+
     nvfp4_scale_compression: bool = False
     """Losslessly compress Qwen4Exp routed NVFP4 scales on SM120.
 

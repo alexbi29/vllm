@@ -81,6 +81,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MultiModalEmbeddings,
@@ -1505,6 +1506,8 @@ class MuseGlimmerVisionAdapter(nn.Module):
 
 
 class MuseGlimmerMLP(nn.Module):
+    scale6 = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -1536,6 +1539,8 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.scale6 is not None:
+            return self.scale6(self, x)
         gate_up, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
@@ -1830,7 +1835,17 @@ class MuseGlimmerDecoderLayer(nn.Module):
         return residual + post(x), residual
 
 
-class MuseGlimmerModel(nn.Module, EagleModelMixin):
+class MuseGlimmerModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+    def validate_weight_reload(self) -> None:
+        if self.use_scale6:
+            raise RuntimeError("Weight reload is unsupported with Muse scale6")
+
+    def process_weights_after_loading(self) -> None:
+        if self.use_scale6:
+            from vllm.models.muse_glimmer.nvidia.scale6 import pack_model
+
+            pack_model(self.layers)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = _text_config(vllm_config.model_config.hf_config)
@@ -1856,6 +1871,11 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             and vllm_config.model_config.dtype == torch.bfloat16
             and config.hidden_size <= 8192
         )
+        self.use_scale6 = vllm_config.kernel_config.muse_glimmer_scale6
+        if self.use_scale6:
+            from vllm.models.muse_glimmer.nvidia.scale6 import validate_config
+
+            validate_config(vllm_config)
         self.pack_output_gate = _can_pack_output_gate(vllm_config, prefix)
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -2194,6 +2214,10 @@ class MuseGlimmerForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.model.use_scale6 and any(
+            layer.mlp.scale6 is not None for layer in self.model.layers
+        ):
+            self.model.validate_weight_reload()
         loader = AutoWeightsLoader(self)
         mapper = self.hf_to_vllm_mapper
         if self.model.pack_output_gate:
