@@ -4,7 +4,6 @@
 # tests/models/ernie5_5/test_patches.py
 """Tests for the hooks that patch shared vLLM code for ERNIE 5.5."""
 
-import asyncio
 from types import SimpleNamespace
 from typing import get_args
 
@@ -199,10 +198,8 @@ def test_parallel_tool_calls_false_reaches_template(
         ),
     )
     with pytest.raises(_StopRender):
-        asyncio.run(
-            OnlineRenderer.preprocess_chat(
-                _FakeOnlineRenderer(model_type), request, [], None, None
-            )
+        OnlineRenderer._validate_and_resolve_chat_params(
+            _FakeOnlineRenderer(model_type), request, None
         )
 
     kwargs = request.build_chat_params().chat_template_kwargs

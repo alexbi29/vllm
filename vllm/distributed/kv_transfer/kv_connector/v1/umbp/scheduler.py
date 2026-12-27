@@ -1040,9 +1040,8 @@ class UMBPStoreConnectorScheduler:
                 )
             }
             scheduler_output.new_block_ids_to_zero = [
-                block_id
-                for block_id in scheduler_output.new_block_ids_to_zero
-                if block_id not in loaded
+                [block_id for block_id in group if block_id not in loaded]
+                for group in scheduler_output.new_block_ids_to_zero
             ]
 
         for request_id in scheduler_output.preempted_req_ids or set():

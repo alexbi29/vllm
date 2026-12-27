@@ -4513,7 +4513,7 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     # this step. The chunk must be dropped even though its last block is not.
     finish = SchedulerOutput.make_empty()
     finish.finished_req_ids = {"req"}
-    finish.new_block_ids_to_zero = [15]
+    finish.new_block_ids_to_zero = [[15]]
     assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11, 12, 13]])
 
     assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
@@ -4704,7 +4704,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     output.finished_req_ids = {"req"}
     # Block 12 is the full-attention source of the boundary at token 28, and
     # core hands it to another request this step.
-    output.new_block_ids_to_zero = [12]
+    output.new_block_ids_to_zero = [[12]]
     output.kv_connector_block_state = KVConnectorBlockState(
         req_ids=set(),
         resolve_block_ids={}.__getitem__,
@@ -8045,7 +8045,7 @@ def test_async_load_fences_block_writes(
     assert not output.num_scheduled_tokens
     assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
-        assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
+        assert reserved_blocks <= set().union(*(output.new_block_ids_to_zero or ()))
         assert metadata.jobs_to_flush == overlapping_stores
     else:
         assert not output.new_block_ids_to_zero

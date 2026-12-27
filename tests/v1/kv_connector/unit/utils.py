@@ -605,7 +605,9 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
             ],
             reads_to_finish=sorted(reused),
             checks_page_zeroing=not reused.isdisjoint(
-                scheduler_output.new_block_ids_to_zero or ()
+                block_id
+                for group in scheduler_output.new_block_ids_to_zero or ()
+                for block_id in group
             ),
         )
 

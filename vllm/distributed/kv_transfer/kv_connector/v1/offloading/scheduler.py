@@ -2303,7 +2303,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     )
 
         self._current_batch_write_candidate_block_ids.update(
-            bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
+            bid
+            for group in scheduler_output.new_block_ids_to_zero or ()
+            for bid in group
+            if bid != 0
         )
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)

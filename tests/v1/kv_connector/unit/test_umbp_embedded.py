@@ -1041,7 +1041,7 @@ def test_synchronous_load_blocks_skip_zeroing(
     loaded = output.kv_connector_metadata.load_requests[request.request_id].block_ids
     assert loaded == block_ids[:3]
     # The block the request computes itself is still zeroed.
-    assert output.new_block_ids_to_zero == block_ids[3:]
+    assert output.new_block_ids_to_zero == [block_ids[3:]]
 
     if load_fails:
         if policy == "fail":
@@ -1052,7 +1052,7 @@ def test_synchronous_load_blocks_skip_zeroing(
         assert set(loaded) <= set(reused_ids)
         # Only the step that reallocates them zeroes them: a zeroing queued in
         # any other step is not ordered against a later load into them.
-        assert reused.new_block_ids_to_zero == reused_ids
+        assert reused.new_block_ids_to_zero == [reused_ids]
     _run_to_completion(scheduler, worker)
     worker.shutdown()
 
