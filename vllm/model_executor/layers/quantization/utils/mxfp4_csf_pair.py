@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Paired reconstruction preserving DeepSeek's existing one-bit codec."""
 
-from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
     _compact_active_experts,
 )
 from vllm.triton_utils import tl, triton
