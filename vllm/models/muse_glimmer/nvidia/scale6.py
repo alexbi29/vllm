@@ -85,8 +85,15 @@ def pack_scales(scale: torch.Tensor) -> torch.Tensor | None:
     if not rows or not cols or rows % 128 or cols % 8:
         return None
     data = scale.view(torch.uint8)
-    if not torch.all((data >= 64) & (data < 127)).item():
-        return None
+    return _pack(data) if _fits(data).item() else None
+
+
+def _fits(data: torch.Tensor) -> torch.Tensor:
+    return torch.all((data >= 64) & (data < 127))
+
+
+def _pack(data: torch.Tensor) -> torch.Tensor:
+    rows, cols = data.shape
     # Undo the 128x4 row permutation and pair consecutive scale tiles.
     words = (
         data.view(rows // 128, cols // 8, 2, 32, 4, 4)
@@ -106,13 +113,12 @@ def _reject_export(*args):
 def pack_model(layers: torch.nn.ModuleList) -> None:
     """Called after ModelOpt has finalized scales, including any shard folds."""
     _native()
-    packed = total = saved = 0
+    projections = []
     for layer in layers:
         mlp = layer.mlp
         if mlp.scale6 is not None:
             raise RuntimeError("Muse scale6 was already initialized")
         pair = (mlp.gate_up_proj, mlp.down_proj)
-        flags = []
         for proj, (n, k) in zip(pair, _SHAPES):
             if not (
                 type(getattr(proj.quant_method, "kernel", None))
@@ -130,22 +136,41 @@ def pack_model(layers: torch.nn.ModuleList) -> None:
                 raise ValueError(
                     "Muse scale6 requires Glimmer 1.5 FlashInfer CUTLASS W4A4 MLPs"
                 )
-            data = pack_scales(proj.weight_scale)
-            flags.append(data is not None)
-            total += 1
-            if data is not None:
-                saved += proj.weight_scale.nbytes - data.nbytes
-                # Keep the parameter identity but release its larger storage.
-                proj.weight_scale.data = data
-                proj.register_state_dict_pre_hook(_reject_export)
-                packed += 1
-        if any(flags):
-            mlp.scale6 = Scale6MLP(*flags)
+            projections.append(proj)
+
+    # Allocating each smaller plane out of the original weight segments pins
+    # their unused tails. Give all packed planes a single dedicated storage.
+    eligible = []
+    for proj in projections:
+        scale = proj.weight_scale
+        if scale.dtype != torch.float8_e4m3fn or not scale.is_contiguous():
+            raise ValueError("Expected contiguous E4M3 weight scales")
+        eligible.append(_fits(scale.view(torch.uint8)))
+    if not eligible:
+        return
+    flags = torch.stack(eligible).tolist()
+    raw = sum(p.weight_scale.nbytes for p, ok in zip(projections, flags) if ok)
+    arena = torch.empty(
+        raw // 4 * 3, dtype=torch.uint8, device=projections[0].weight.device
+    )
+    offset = 0
+    for proj, ok in zip(projections, flags):
+        if ok:
+            data = _pack(proj.weight_scale.view(torch.uint8))
+            chunk = arena.narrow(0, offset, data.numel()).view_as(data)
+            chunk.copy_(data)
+            proj.weight_scale.data = chunk
+            proj.register_state_dict_pre_hook(_reject_export)
+            offset += data.numel()
+    assert offset == arena.numel()
+    for layer, gate, down in zip(layers, flags[::2], flags[1::2]):
+        if gate or down:
+            layer.mlp.scale6 = Scale6MLP(gate, down)
     logger.info(
         "Muse scale6 packed %d/%d MLP matrices, saved %d bytes before scratch",
-        packed,
-        total,
-        saved,
+        sum(flags),
+        len(flags),
+        raw - arena.nbytes,
     )
 
 
