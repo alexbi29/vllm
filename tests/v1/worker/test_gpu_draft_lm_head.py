@@ -541,7 +541,8 @@ def test_token_ranges_quantize_only_their_rows(
     draft_head = subset_lm_head_copy(head, ranges, spec)
     compact = draft_head.compact
     assert compact.weight.dtype != torch.bfloat16
-    assert compact.output_size_per_partition == rows
+    assert compact.num_embeddings == rows
+    assert compact.output_size_per_partition == (rows + 15) // 16 * 16
     assert draft_head.weight.data_ptr() == head.weight.data_ptr()
 
     logits_processor = LogitsProcessor(VOCAB)
