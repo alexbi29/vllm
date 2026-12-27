@@ -469,11 +469,13 @@ def _quantized_rows_copy(
             rows,
             lm_head.embedding_dim,
             params_dtype=dtype,
-            padding_size=1,
+            # Each rank quantizes its own ranges. Align its GEMM output columns.
+            padding_size=16,
             prefix=lm_head.prefix,
             disable_tp=True,
         )
     staging = staging.to(lm_head.weight.device)
+    staging.weight.data[rows:].zero_()
     offset = 0
     for start, end in ranges:
         staging.weight.data[offset : offset + end - start].copy_(
