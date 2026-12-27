@@ -492,6 +492,12 @@ class KernelConfig:
     Requires eager execution; CPU count polling cannot be CUDA graph captured.
     """
 
+    muse_glimmer_scale6: bool = False
+    """Use lossless six-bit scale storage in Muse Glimmer 1.5 NVFP4 MLPs.
+    Requires the optional SM120 module, BF16, TP1 and FlashInfer CUTLASS.
+    Weight reload, export and offloading are unsupported.
+    """
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent

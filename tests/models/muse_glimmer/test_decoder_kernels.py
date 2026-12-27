@@ -121,3 +121,31 @@ def test_muse_sandwich_norm(rows: int) -> None:
         assert a.shape == b.shape and a.dtype == b.dtype
         assert a.is_contiguous()
         assert (a.float() - b.float()).norm() <= 0.001 * b.float().norm()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+def test_scale6_native_expansion():
+    """Check the optional SM120 extension against the original scale layout."""
+    from pathlib import Path
+
+    from vllm.models.muse_glimmer.nvidia import scale6
+
+    if (
+        not current_platform.is_device_capability(120)
+        or not Path(scale6.__file__).with_name("_scale6.so").is_file()
+    ):
+        pytest.skip("requires the optional Muse SM120 module")
+    gen = torch.Generator(device="cuda").manual_seed(SEED)
+    scales = [
+        torch.randint(64, 127, shape, dtype=torch.uint8, device="cuda", generator=gen)
+        for shape in ((39936, 416), (6656, 1248))
+    ]
+    for mask in ((True, True), (True, False), (False, True)):
+        original = [s.view(torch.float8_e4m3fn) for s in scales]
+        data = [
+            scale6.pack_scales(x) if eligible else x
+            for x, eligible in zip(original, mask)
+        ]
+        got = scale6.Scale6MLP(*mask).expand(data)
+        for actual, expected in zip(got, scales):
+            assert torch.equal(actual.view(torch.uint8), expected)
