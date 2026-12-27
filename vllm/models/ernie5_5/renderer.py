@@ -38,7 +38,6 @@ from vllm.renderers.params import (
     ChatParams,
     RawChatParams,
     filter_unset_kwargs,
-    merge_kwargs,
 )
 from vllm.utils.async_utils import make_async
 
@@ -132,8 +131,6 @@ class Ernie5_5Renderer(HfRenderer):
         chat_params: RawChatParams,
         *,
         template_config: Any = None,
-        template_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
         """Keep `reasoning_effort` from implying `enable_thinking`.
 
@@ -148,16 +145,11 @@ class Ernie5_5Renderer(HfRenderer):
         resolved = super().resolve_chat_params(
             chat_params,
             template_config=template_config,
-            template_kwargs=template_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
         )
         if "enable_thinking" in user_kwargs:
             return resolved
         config = template_config or self.chat_template_config
-        defaults = merge_kwargs(
-            config.default_chat_template_kwargs if config is not None else None,
-            template_kwargs,
-        )
+        defaults = config.default_chat_template_kwargs or {}
         kwargs = dict(resolved.chat_template_kwargs)
         if "enable_thinking" in defaults:
             kwargs["enable_thinking"] = defaults["enable_thinking"]
