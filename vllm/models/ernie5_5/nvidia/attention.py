@@ -738,11 +738,13 @@ class Ernie5_5IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         max_logits_bytes: int,
         request_offset: int = 0,
         fused_mqa_topk_eligible: bool = False,
+        prefill_mqa_heads: int | None = None,
     ) -> list[PrefillChunkSlices]:
         # The fused top-k needs no logits matrix, so its requests stay whole.
         vllm_split = functools.partial(
             super()._split_indexer_prefill_chunks,
             fused_mqa_topk_eligible=fused_mqa_topk_eligible,
+            prefill_mqa_heads=prefill_mqa_heads,
         )
         args = (
             compressed_seq_lens_cpu,

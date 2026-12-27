@@ -151,13 +151,11 @@ def test_prefill_releases_logits_before_allocating_next_chunk(monkeypatch):
         )
         for start in (0, 2)
     ]
-    monkeypatch.setattr(
-        sparse_indexer,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata={INDEXER_LAYER: metadata},
-            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
-        ),
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={INDEXER_LAYER: metadata},
+        slot_mapping={INDEXER_LAYER: metadata.slot_mapping},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
     monkeypatch.setattr(
         sparse_indexer.current_platform, "fp8_dtype", lambda: torch.float16
@@ -186,26 +184,27 @@ def test_prefill_releases_logits_before_allocating_next_chunk(monkeypatch):
     monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", allocate_logits)
     monkeypatch.setattr(sparse_indexer.ops, "top_k_per_row_prefill", select)
     output = torch.empty((4, 2), dtype=torch.int32)
-    result = sparse_indexer.sparse_attn_indexer(
-        torch.empty(4, 1),
-        INDEXER_LAYER,
-        torch.empty(1),
-        torch.empty(4, 1, 4, dtype=torch.float16),
-        None,
-        None,
-        torch.ones(4, 1),
-        128,
-        "ue8m0",
-        2,
-        4,
-        4096,
-        4,
-        output,
-        True,
-        False,
-        False,
-        None,
-    )
+    with override_forward_context(context):
+        result = sparse_indexer.sparse_attn_indexer(
+            torch.empty(4, 1),
+            INDEXER_LAYER,
+            torch.empty(1),
+            torch.empty(4, 1, 4, dtype=torch.float16),
+            None,
+            None,
+            torch.ones(4, 1),
+            128,
+            "ue8m0",
+            2,
+            4,
+            4096,
+            4,
+            output,
+            True,
+            False,
+            False,
+            None,
+        )
     assert result is output
     assert len(references) == 2
     assert all(reference() is None for reference in references)

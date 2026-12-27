@@ -234,11 +234,13 @@ def test_builder_splits_with_vllm_without_the_fused_top_k(monkeypatch):
     builder = object.__new__(Ernie5_5IndexerMetadataBuilder)
     args = (torch.tensor([131072]), torch.tensor([8192]), 1 << 20, 512 << 20)
     builder.split_config = None
-    assert builder._split_indexer_prefill_chunks(*args) == _split([131072], [8192])
+    assert builder._split_indexer_prefill_chunks(
+        *args, prefill_mqa_heads=None
+    ) == _split([131072], [8192])
     builder.split_config = fused.FusedTopkConfig(PREFIX, "fp8", 64, HEAD_DIM, TOPK, 148)
-    assert builder._split_indexer_prefill_chunks(*args, request_offset=2) == [
-        (slice(2, 3), slice(0, 8192))
-    ]
+    assert builder._split_indexer_prefill_chunks(
+        *args, request_offset=2, prefill_mqa_heads=None
+    ) == [(slice(2, 3), slice(0, 8192))]
 
 
 @requires_halops_install
