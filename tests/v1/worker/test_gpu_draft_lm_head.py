@@ -217,7 +217,7 @@ def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
 
     target = object.__new__(DeepseekV41LLMForCausalLM)
     torch.nn.Module.__init__(target)
-    target.lm_head = _target_head(monkeypatch)
+    target.lm_head = _target_head()
     target.logits_processor = LogitsProcessor(VOCAB)
     hidden = torch.randn(12, HIDDEN, device="cuda", dtype=torch.bfloat16)
     bf16 = target.logits_processor(target.lm_head, hidden)
@@ -316,7 +316,7 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
     """A draft reset zeroes the head copy; a draft update without lm_head
     re-derives it from the untouched target head."""
     target, drafter = torch.nn.Module(), torch.nn.Module()
-    target.lm_head = _target_head(monkeypatch)
+    target.lm_head = _target_head()
     drafter.private = torch.nn.Linear(1, 1, bias=False, device="cuda")
     torch.nn.init.ones_(drafter.private.weight)
     record_metadata_for_reloading(target)
@@ -444,7 +444,7 @@ def test_quantized_draft_head_with_fp32_target_head(
     """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
     copy runs its own kernel and returns fp32 logits like the target head. The
     target's own logits still need an unquantized head."""
-    head = _target_head(monkeypatch)
+    head = _target_head()
     target_processor = LogitsProcessor(VOCAB)
     drafter = torch.nn.Module()
     drafter.logits_processor = LogitsProcessor(VOCAB)
@@ -468,7 +468,7 @@ def test_quantized_target_head_with_fp32_head_dtype_raises(
 ):
     """Only the drafter is exempt: a quantized target head cannot run in
     `head_dtype`, so it must not silently fall back to the model dtype."""
-    _target_head(monkeypatch)
+    _target_head()
     spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
     assert spec is not None
     head = ParallelLMHead(
@@ -537,7 +537,8 @@ def test_token_ranges_quantize_only_their_rows(
     head = _target_head()
     ranges = [(0, 1000), (3900, VOCAB)]
     rows = sum(b - a for a, b in ranges)
-    draft_head = subset_lm_head_copy(head, ranges, quantization)
+    spec = SpeculativeConfig._parse_draft_lm_head_quantization(quantization)
+    draft_head = subset_lm_head_copy(head, ranges, spec)
     compact = draft_head.compact
     assert compact.weight.dtype != torch.bfloat16
     assert compact.output_size_per_partition == rows
@@ -555,7 +556,7 @@ def test_token_ranges_quantize_only_their_rows(
     assert rel_err < (0.05 if quantization == "fp8" else 0.15)
     if quantization == "fp8":
         # Per-row scales: the rows quantize exactly as in a full quantized head.
-        full = logits_processor(quantized_lm_head_copy(head, "fp8"), hidden).float()
+        full = logits_processor(quantized_lm_head_copy(head, spec), hidden).float()
         torch.testing.assert_close(out[:, inside], full[:, inside])
 
     drafter = torch.nn.Module()
@@ -563,7 +564,7 @@ def test_token_ranges_quantize_only_their_rows(
     ptrs = {k: t.data_ptr() for k, t in _tensors(compact).items()}
     head.weight.data.copy_(_target_head(seed=1).weight)
     refresh_quantized_lm_heads(drafter)
-    fresh = _tensors(subset_lm_head_copy(head, ranges, quantization).compact)
+    fresh = _tensors(subset_lm_head_copy(head, ranges, spec).compact)
     for name, tensor in _tensors(compact).items():
         assert tensor.data_ptr() == ptrs[name]
         if name != "workspace":
@@ -628,7 +629,8 @@ def test_token_ranges_follow_the_vocab_shard(
         added_vocab_end_index=start + half,
     )
     ranges = [(0, 1000), (3900, VOCAB)] if shard != "empty" else [(1000, 1500)]
-    draft_head = subset_lm_head_copy(head, ranges, quantization)
+    spec = SpeculativeConfig._parse_draft_lm_head_quantization(quantization)
+    draft_head = subset_lm_head_copy(head, ranges, spec)
     assert getattr(draft_head.quant_method, "ranges", None) == expected_rows
     assert hasattr(draft_head, "compact") == bool(quantization and expected_rows)
 
