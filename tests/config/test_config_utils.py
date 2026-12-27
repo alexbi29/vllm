@@ -56,7 +56,9 @@ def test_gemma4_compact_kv_reaches_text_model_and_compilation_cache(
     from vllm.config.model import ModelConfig
     from vllm.model_executor.models.config import Gemma4Config as ModelVerifier
 
-    parent = Gemma4Config(architectures=["Gemma4ForConditionalGeneration"])
+    parent = Gemma4Config(
+        architectures=["Gemma4ForConditionalGeneration"], vision_config={}
+    )
     parent.save_pretrained(tmp_path)
     config = ModelConfig(
         model=str(tmp_path), skip_tokenizer_init=True, dtype="bfloat16"
