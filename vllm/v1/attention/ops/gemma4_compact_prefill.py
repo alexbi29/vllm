@@ -25,7 +25,7 @@ def _has_kernel() -> bool:
     if not (current_platform.is_cuda() and current_platform.is_device_capability(120)):
         return False
     try:
-        import vllm._C_stable_libtorch  # noqa: F401
+        import vllm._C  # noqa: F401
 
         return torch._C._dispatch_has_kernel_for_dispatch_key(
             "_C::gemma4_compact_prefill", "CUDA"
