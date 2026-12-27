@@ -111,14 +111,11 @@ def test_sm120_dsv4_capability_checks_exact_dispatch_shape(monkeypatch) -> None:
     )
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
     monkeypatch.setattr(fi_utils, "_get_submodule", lambda _name: fake_module)
-    fi_utils.has_flashinfer_sparse_mla_sm120_config.cache_clear()
 
     assert fi_utils.has_flashinfer_sparse_mla_sm120_config(32, 128)
     assert fi_utils.has_flashinfer_sparse_mla_sm120_config(32, 192)
     assert not fi_utils.has_flashinfer_sparse_mla_sm120_config(32, 256)
     assert not fi_utils.has_flashinfer_sparse_mla_sm120_config(16, 192)
-
-    fi_utils.has_flashinfer_sparse_mla_sm120_config.cache_clear()
 
 
 def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
