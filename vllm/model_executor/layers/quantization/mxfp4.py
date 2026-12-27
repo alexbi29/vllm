@@ -901,7 +901,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
-        from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+        from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
             is_draft_model_load,
             should_compress_mxfp4_scales,
         )

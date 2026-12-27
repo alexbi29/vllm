@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
     CompressedMxfp4Scales,
 )
 
@@ -85,7 +85,7 @@ def test_compression_excludes_draft_tags_and_shifted_mtp_layers(nested):
 
     from vllm.compilation.backends import set_model_tag
     from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+    from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
         should_compress_mxfp4_scales,
     )
     from vllm.transformers_utils.config import get_hf_text_config
@@ -117,7 +117,7 @@ def test_draft_compression_is_opt_in():
 
     from vllm.compilation.backends import set_model_tag
     from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+    from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
         should_compress_mxfp4_scales,
     )
 

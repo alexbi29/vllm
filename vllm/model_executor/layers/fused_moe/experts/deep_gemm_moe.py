@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+    from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
         CompressedMxfp4Scales,
     )
 
@@ -700,7 +700,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.config import get_current_vllm_config_or_none
-        from vllm.model_executor.layers.quantization.utils.mxfp4_csf import (
+        from vllm.model_executor.layers.quantization.utils.deepgemm_mxfp4_csf import (
             CompressedMxfp4Scales,
             reject_compressed_scale_export,
             should_compress_mxfp4_scales,
