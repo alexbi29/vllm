@@ -35,6 +35,10 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
     set_triton_ptr_range,
 )
+from vllm.v1.attention.ops.sm120_swa_splitkv import (
+    SM120_SPLITKV_MAX_QUERY_LEN,
+    sm120_swa_gqa_splitkv_attention,
+)
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -603,6 +607,28 @@ class TritonAttentionImpl(AttentionImpl):
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
 
+        # FP8 KV selects this backend on SM12x, where the unified kernel packs one
+        # token per block at 16 queries per KV head and splits KV for at most
+        # MAX_3D_QUERY_LEN tokens: verifying 16 drafts reads the KV 16 times.
+        self._can_use_sm120_splitkv = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and self.attn_type == AttentionType.DECODER
+            and self.head_size == 128
+            and self.alibi_slopes is None
+            and not self.logits_soft_cap
+            and self.sinks is None
+            and self.chunk_lookback < 0
+            and not self.use_td
+            and self.num_heads % self.num_kv_heads == 0
+            and self.num_heads // self.num_kv_heads in (4, 8, 16, 32)
+        )
+        if self._can_use_sm120_splitkv:
+            # The split-KV kernel dequantizes KV and multiplies in the query's dtype.
+            self.supports_quant_query_input = False
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -731,6 +757,44 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
         if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
             mm_prefix_range_tensor = None
+
+        if (
+            self._can_use_sm120_splitkv
+            and (
+                max_seqlen_q <= SM120_SPLITKV_MAX_QUERY_LEN
+                # The grid holds num_reqs x the longest query: leave batches of
+                # many short queries and one long prompt to the unified kernel.
+                or max_seqlen_q * (cu_seqlens_q.shape[0] - 1) <= 32 * num_actual_tokens
+            )
+            # Only the unified kernel is batch invariant across query lengths.
+            and not envs.VLLM_BATCH_INVARIANT
+            and isinstance(attn_metadata.causal, bool)
+            and (attn_metadata.causal or self.sliding_window[0] >= 0)
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_window is None
+            and output_scale is None
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and layer._k_scale.numel() == 1
+            and layer._v_scale.numel() == 1
+            and key_cache.shape[1] >= 16
+            and key_cache.shape[1] & (key_cache.shape[1] - 1) == 0
+        ):
+            sm120_swa_gqa_splitkv_attention(
+                q=query[:num_actual_tokens],
+                k_cache=key_cache,
+                v_cache=value_cache,
+                out=output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k,
+                block_table=block_table,
+                max_seqlen_q=max_seqlen_q,
+                softmax_scale=self.scale,
+                window_left=self.sliding_window[0],
+                causal=attn_metadata.causal,
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
+            )
+            return output
 
         unified_attention(
             q=query[:num_actual_tokens],

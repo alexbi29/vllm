@@ -22,7 +22,8 @@ pytestmark = [
 @pytest.mark.parametrize("window", [-1, 2047])
 @pytest.mark.parametrize("page", [64, 256])
 @pytest.mark.parametrize("graph", [False, True])
-def test_device_query_lengths_match_reference(window, page, graph):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_device_query_lengths_match_reference(window, page, graph, fp8):
     """Uneven per-request lengths, also when a graph captured with full-length
     requests replays them: lengths come from the device query_start_loc."""
     from vllm.v1.attention.ops.sm120_swa_splitkv import (
@@ -47,6 +48,20 @@ def test_device_query_lengths_match_reference(window, page, graph):
         torch.randn(s, device="cuda", generator=generator).to(torch.bfloat16)
         for s in (shape, shape, (tokens, heads, dim))
     )
+    k_scale = v_scale = None
+    k_ref, v_ref = k, v
+    if fp8:
+        # Different scales catch a K/V mix-up; the reference reads the stored values.
+        k_scale = torch.tensor(1 / 64, device="cuda")
+        v_scale = torch.tensor(1 / 32, device="cuda")
+        k, v = (
+            (x.float() / scale).to(torch.float8_e4m3fn)
+            for x, scale in ((k, k_scale), (v, v_scale))
+        )
+        k_ref, v_ref = (
+            (x.float() * scale).to(torch.bfloat16)
+            for x, scale in ((k, k_scale), (v, v_scale))
+        )
     lengths = torch.zeros(requests, dtype=torch.int32, device="cuda")
     offsets = torch.zeros(requests + 1, dtype=torch.int32, device="cuda")
     total = torch.zeros(requests, dtype=torch.int32, device="cuda")
@@ -70,6 +85,8 @@ def test_device_query_lengths_match_reference(window, page, graph):
             softmax_scale=dim**-0.5,
             window_left=window,
             causal=True,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     set_lengths([8, 8, 8, 8])
@@ -89,7 +106,9 @@ def test_device_query_lengths_match_reference(window, page, graph):
             length = context[i] + count
             position = torch.arange(length, device="cuda")
             rows = table[i].long()[position // page], position % page
-            keys, vals = (x[rows].double().repeat_interleave(16, 1) for x in (k, v))
+            keys, vals = (
+                x[rows].double().repeat_interleave(16, 1) for x in (k_ref, v_ref)
+            )
             query = q[row : row + count].double()
             score = torch.einsum("qhd,khd->hqk", query, keys) * dim**-0.5
             last = context[i] + torch.arange(count, device="cuda")
@@ -103,6 +122,72 @@ def test_device_query_lengths_match_reference(window, page, graph):
                 out[row : row + count].double(), expected, rtol=0, atol=2e-2
             )
             row += count
+
+
+@pytest.mark.parametrize("window", [None, 2048])
+@pytest.mark.parametrize("queries", [1, 16, 600])
+def test_fp8_kv_triton_backend_routes_here(monkeypatch, window, queries):
+    """FP8 KV selects the Triton backend: decode, verification and prefill must
+    take this kernel, with a BF16 query, and match the unified kernel."""
+    from types import SimpleNamespace
+
+    import vllm.v1.attention.backends.triton_attn as triton_attn
+
+    generator = torch.Generator("cuda").manual_seed(0)
+    heads, kv_heads, dim, page, length = 32, 2, 128, 64, 3000
+    pages = -(-length // page)
+    impl = triton_attn.TritonAttentionImpl(
+        heads, dim, dim**-0.5, kv_heads, None, window, "fp8"
+    )
+    assert not impl.supports_quant_query_input
+    layer = SimpleNamespace(
+        _q_scale=torch.tensor(1.0, device="cuda"),
+        _k_scale=torch.tensor(1 / 64, device="cuda"),
+        _v_scale=torch.tensor(1 / 32, device="cuda"),
+        use_mm_prefix=False,
+    )
+    # Logical (blocks, KV heads, block size, K then V).
+    cache = torch.randn(
+        (pages, kv_heads, page, 2 * dim), device="cuda", generator=generator
+    )
+    cache = (cache * 48).to(torch.float8_e4m3fn)
+    query = torch.randn((queries, heads, dim), device="cuda", generator=generator).to(
+        torch.bfloat16
+    )
+    segments = (16, heads, 16)
+    metadata = triton_attn.TritonAttentionMetadata(
+        num_actual_tokens=queries,
+        max_query_len=queries,
+        query_start_loc=torch.tensor([0, queries], dtype=torch.int32, device="cuda"),
+        max_seq_len=length,
+        seq_lens=torch.tensor([length], dtype=torch.int32, device="cuda"),
+        block_table=torch.arange(pages, dtype=torch.int32, device="cuda")[None],
+        causal=True,
+        seq_threshold_3D=64,
+        num_par_softmax_segments=16,
+        softmax_segm_output=torch.empty((*segments, dim), device="cuda"),
+        softmax_segm_max=torch.empty(segments, device="cuda"),
+        softmax_segm_expsum=torch.empty(segments, device="cuda"),
+    )
+    calls = []
+    split = triton_attn.sm120_swa_gqa_splitkv_attention
+    monkeypatch.setattr(
+        triton_attn,
+        "sm120_swa_gqa_splitkv_attention",
+        lambda **kwargs: (calls.append(kwargs["max_seqlen_q"]), split(**kwargs)),
+    )
+
+    def run():
+        out = torch.empty_like(query)
+        impl.forward(layer, query, None, None, cache, metadata, out)
+        return out
+
+    routed = run()
+    assert calls == [queries]
+    impl._can_use_sm120_splitkv = False
+    unified = run()
+    assert calls == [queries]
+    torch.testing.assert_close(routed, unified, rtol=0, atol=1e-2)
 
 
 @pytest.mark.parametrize(
