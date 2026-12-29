@@ -38,7 +38,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-# Longest per-request query FlashAttentionImpl routes here.
+# Longest per-request query of the decode and verification launches.
 SM120_SPLITKV_MAX_QUERY_LEN: int = 16
 
 _LOG2E: float = 1.4426950408889634
@@ -148,6 +148,8 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     stride_ls,
     stride_lt,
     num_splits,
+    k_scale_ptr,
+    v_scale_ptr,
     CAUSAL: tl.constexpr,
     WINDOW: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -264,6 +266,9 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
 
     SINGLE_PAGE: tl.constexpr = (PAGE_SIZE >= BLOCK_N) and (PAGE_SIZE % BLOCK_N == 0)
     step = 1 if SINGLE_SPLIT else num_splits
+    if k_scale_ptr is not None:
+        k_scale = tl.load(k_scale_ptr)
+        v_scale = tl.load(v_scale_ptr)
 
     for n in range(n_lo + split_id, n_hi, step):
         keys = n * BLOCK_N + offs_n
@@ -290,6 +295,9 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
             mask=key_valid[:, None],
             other=0.0,
         )
+        if k_scale_ptr is not None:
+            # Same rounding as the unified kernel's per-tensor FP8 path.
+            k = (k.to(tl.float32) * k_scale).to(q.dtype)
 
         qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
         dist = pos_q[:, None] - keys[None, :]
@@ -329,6 +337,8 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
             mask=key_valid[:, None],
             other=0.0,
         )
+        if k_scale_ptr is not None:
+            v = (v.to(tl.float32) * v_scale).to(q.dtype)
         acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
         m_i = m_new
 
@@ -428,7 +438,8 @@ def plan_sm120_swa_splitkv(
     else:
         block_m = 128
 
-    block_n = 32
+    # Prefill amortizes a wider KV tile over its full query tiles.
+    block_n = 64 if max_seqlen_q > SM120_SPLITKV_MAX_QUERY_LEN else 32
     tokens_per_tile = block_m // g
     m_tiles_per_req = (max_seqlen_q + tokens_per_tile - 1) // tokens_per_tile
     base_ctas = max(1, m_tiles_per_req * num_reqs * num_kv_heads)
@@ -443,7 +454,9 @@ def plan_sm120_swa_splitkv(
             max_window_splits = max(1, (max_window_tiles + 3) // 4)
             raw_splits = min(max_window_splits, max(1, target_ctas // base_ctas))
         else:
-            raw_splits = min(96, max(1, target_ctas // base_ctas))
+            # Graphs pad `num_reqs` to their token count, so a grid sized by it
+            # leaves one long request a few blocks. Empty splits exit early.
+            raw_splits = max(32, min(96, target_ctas // base_ctas))
     else:
         target_ctas = 2 * num_sms
         if window > 0:
@@ -475,12 +488,19 @@ def sm120_swa_gqa_splitkv_attention(
     causal: bool = True,
     batch_invariant: bool = False,
     request_mask: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute SM120 GQA-packed deterministic Split-KV paged attention into `out`."""
+    """Execute SM120 GQA-packed deterministic Split-KV paged attention into `out`.
+
+    An FP8 KV cache needs `k_scale` and `v_scale`, the per-tensor scales that
+    dequantize it, as one-element FP32 tensors with a fixed address."""
     num_actual_tokens, num_heads, head_dim = q.shape
     if num_actual_tokens == 0:
         return out
 
+    assert (k_scale is None) == (v_scale is None)
+    assert (k_scale is None) == (k_cache.dtype == q.dtype)
     num_kv_heads = k_cache.shape[2]
     page_size = k_cache.shape[1]
     g = num_heads // num_kv_heads
@@ -550,6 +570,8 @@ def sm120_swa_gqa_splitkv_attention(
         stride_ls,
         stride_lt,
         num_splits,
+        k_scale,
+        v_scale,
         CAUSAL=bool(causal),
         WINDOW=window,
         NUM_KV_HEADS=num_kv_heads,
