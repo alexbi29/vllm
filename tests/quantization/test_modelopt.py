@@ -579,6 +579,28 @@ def test_modelopt_nvfp4_leaves_excluded_parallel_lm_head_unquantized():
     assert isinstance(method, UnquantizedLinearMethod)
 
 
+@pytest.mark.parametrize("key", ["kv_cache_quant_algo", "kv_cache_scheme"])
+def test_modelopt_mixed_loads_kv_scales_from_config_json(key):
+    """config.json names FP8 KV either way; missing it drops calibrated scales."""
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    value = "FP8" if key == "kv_cache_quant_algo" else {"type": "float", "num_bits": 8}
+    config = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {
+            "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4", "group_size": 16}
+        },
+    }
+    assert (
+        ModelOptMixedPrecisionConfig.from_config(config).kv_cache_quant_method is None
+    )
+    loaded = ModelOptMixedPrecisionConfig.from_config({**config, key: value})
+    assert loaded.kv_cache_quant_method == "FP8"
+
+
 def test_modelopt_nvfp4_reads_exclude_modules_from_config_json():
     config = ModelOptNvFp4Config.from_config(
         {

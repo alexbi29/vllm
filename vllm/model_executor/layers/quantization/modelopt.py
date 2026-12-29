@@ -413,7 +413,8 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             # {"quant_algo": "...", "quant_method": "modelopt"}
             quant_method = config.get("quant_algo")
 
-            # "kv_cache_scheme" (a dict) instead of "kv_cache_quant_algo" (a string).
+            # "kv_cache_scheme" (a dict), or "kv_cache_quant_algo" (a string) as in
+            # hf_quant_config.json. Missing either drops the KV scales silently.
             kv_cache_scheme = config.get("kv_cache_scheme")
             if isinstance(kv_cache_scheme, dict) and (
                 kv_cache_scheme.get("type") == "float"
@@ -421,7 +422,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             ):
                 kv_cache_quant_method = "FP8"
             else:
-                kv_cache_quant_method = None
+                kv_cache_quant_method = config.get("kv_cache_quant_algo")
 
             # ModelOpt checkpoints use either key across export versions.
             exclude_modules = config.get("ignore", config.get("exclude_modules", []))
