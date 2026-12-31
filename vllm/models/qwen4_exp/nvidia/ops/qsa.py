@@ -919,9 +919,8 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if (
-        q.dtype == torch.float8_e4m3fn
-        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
+    if q.dtype == torch.float8_e4m3fn and qsa_fp8.use_fp8_decode_kernel(
+        q.shape[0] * k_cache.shape[2], k_cache.dtype
     ):
         return qsa_fp8.qsa_sparse_paged_decode(
             q,
@@ -1092,10 +1091,7 @@ def warmup_qsa_sparse_paged_attention(
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     if q_dtype is None or cache_dtype == torch.uint8:
         q_dtype = cache_dtype
-    if (
-        q_dtype == torch.float8_e4m3fn
-        and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype)
-    ):
+    if q_dtype == torch.float8_e4m3fn and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
         return qsa_fp8.warmup_qsa_fp8_decode(
             kv_cache,
             block_table,

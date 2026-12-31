@@ -206,9 +206,7 @@ def test_fp8_dense_releases_bf16_storage_on_cpu(default_vllm_config, tmp_path):
         expected_scale = torch.full((2, 1), 1 / 512, dtype=torch.float32)
 
         with torch.compiler.set_stance("force_eager"):
-            converted = quantize_dense_fp8(
-                model, r"^0$", "CutlassFp8BlockLinearKernel"
-            )
+            converted = quantize_dense_fp8(model, r"^0$", "CutlassFp8BlockLinearKernel")
 
         assert converted == ["0"]
         assert layer.weight is parameter

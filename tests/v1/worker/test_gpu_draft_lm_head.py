@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import json
 from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.config import ModelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -51,13 +53,29 @@ requires_cuda_w8a16 = pytest.mark.skipif(
 FP8_WEIGHT_ONLY = {"weight": "fp8_per_channel_static", "activation": None}
 
 
-def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
-    # Online methods read the model dtype from the current config.
-    model_config = SimpleNamespace(dtype=torch.bfloat16)
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=model_config),
+@pytest.fixture(autouse=True)
+def head_model_config(default_vllm_config, tmp_path):
+    config = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "hidden_size": HIDDEN,
+        "intermediate_size": HIDDEN * 2,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "vocab_size": VOCAB,
+        "max_position_embeddings": 1024,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        max_model_len=1024,
+        skip_tokenizer_init=True,
     )
+
+
+def _target_head(seed: int = 0) -> ParallelLMHead:
     head = ParallelLMHead(VOCAB, HIDDEN, disable_tp=True)
     gen = torch.Generator().manual_seed(seed)
     head.weight.data.copy_(torch.randn(head.weight.shape, generator=gen) * 0.02)
@@ -127,7 +145,7 @@ def test_draft_head_uses_registered_online_config(monkeypatch):
 def test_tracks_bf16_head_through_logits_processor(
     default_vllm_config, dist_init, monkeypatch, quantization, max_rel_err, min_top1
 ):
-    head = _target_head(monkeypatch)
+    head = _target_head()
     target_weight = head.weight.detach().clone()
     draft_head = _copy(head, quantization)
 
@@ -181,12 +199,12 @@ def test_refresh_follows_target_update(
     """After the target's weights change, the copy is re-derived in place: it
     equals a fresh quantization of the new target, keeps its storage, and
     frees the temporary copy without waiting for the cycle collector."""
-    head = _target_head(monkeypatch)
+    head = _target_head()
     drafter = torch.nn.Module()
     drafter.lm_head = _copy(head, quantization)
     ptrs = {k: t.data_ptr() for k, t in _tensors(drafter.lm_head).items()}
 
-    new_weight = _target_head(monkeypatch, seed=1).weight.detach()
+    new_weight = _target_head(seed=1).weight.detach()
     head.weight.data.copy_(new_weight)
     gc.disable()
     try:
@@ -228,7 +246,7 @@ def test_draft_weight_update_refreshes_copy(
 ):
     """A draft weight update can write a target weight the drafter shares, such
     as an embedding tied to the lm_head; the copy must follow it."""
-    head = _target_head(monkeypatch)
+    head = _target_head()
     drafter = torch.nn.Module()
     drafter.lm_head = _copy(head, "fp8_per_channel")
     worker = _draft_update_worker(
@@ -239,7 +257,7 @@ def test_draft_weight_update_refreshes_copy(
     )
 
     worker.start_draft_weight_update()
-    head.weight.data.copy_(_target_head(monkeypatch, seed=1).weight)
+    head.weight.data.copy_(_target_head(seed=1).weight)
     worker.finish_weight_update()
 
     expected = _tensors(_copy(head, "fp8_per_channel"))
@@ -307,7 +325,7 @@ def test_draft_weight_update_loads_lm_head(
 ):
     """A draft update carrying lm_head.weight loads the shared target head, as
     without quantization, and the copy is re-derived from it in place."""
-    head = _target_head(monkeypatch)
+    head = _target_head()
     record_metadata_for_reloading(head)
     drafter = torch.nn.Module()
     draft_head = _copy(head, quantization)
@@ -348,7 +366,7 @@ def test_layerwise_reload_of_drafter_keeps_copy(
 ):
     """A drafter weight update reloads the drafter layerwise; the derived copy
     must come back unchanged, not be re-quantized."""
-    head = _target_head(monkeypatch)
+    head = _target_head()
     drafter = torch.nn.Module()
     record_metadata_for_reloading(drafter)
     drafter.lm_head = _copy(head, "nvfp4_weight_only")
@@ -447,7 +465,7 @@ def test_token_ranges_head_scores_only_its_ranges(
         assert out.shape == ref.shape == (64, VOCAB)
         torch.testing.assert_close(out[:, inside], ref[:, inside], **BF16_ROUNDING)
         assert torch.isneginf(out[:, ~inside]).all()
-        head.weight.data.copy_(_target_head(monkeypatch, seed=1).weight)
+        head.weight.data.copy_(_target_head(seed=1).weight)
 
 
 @pytest.mark.parametrize(

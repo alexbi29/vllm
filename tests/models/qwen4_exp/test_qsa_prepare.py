@@ -25,6 +25,11 @@ requires_qsa_kernels = pytest.mark.skipif(
     reason="QSA kernels require CUDA and Triton",
 )
 
+requires_sm89 = pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="Native E4M3 pointers require SM89+",
+)
+
 HQ, D = 4, 128
 CR = 4
 MROPE_SECTION = (11, 11, 10)
