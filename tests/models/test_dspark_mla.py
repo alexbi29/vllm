@@ -14,6 +14,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.deepseek_v4.common.spec_decode import duplicate_context_wkv_weights
+from vllm.models.deepseek_v4.nvidia import model as dsv4_model
 from vllm.models.kimi_k3.nvidia import dspark_mla
 from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM, K3DSparkModel
 from vllm.platforms import current_platform
@@ -21,6 +22,102 @@ from vllm.platforms import current_platform
 _ROCM_ONLY = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm DSpark model"
 )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "cache_dtype", [torch.uint8, torch.bfloat16, torch.float8_e4m3fn]
+)
+@pytest.mark.parametrize("pad_heads", [False, True])
+def test_deepseek_profile_reserves_real_fp8_query_output(cache_dtype, pad_heads):
+    """FP8 paged insertion allocates distinct Q even without head padding."""
+    from vllm.models.deepseek_v4.attention import DeepseekV4Attention
+
+    layer = SimpleNamespace(
+        n_local_heads=2,
+        padded_heads=4 if pad_heads else 2,
+        kv_cache_torch_dtype=cache_dtype,
+    )
+    q = torch.randn(2, 2, 512, dtype=torch.bfloat16)
+    result = DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+        layer, q, torch.empty(2, 512), torch.zeros(2, dtype=torch.int64), None
+    )
+    assert result.shape == (2, layer.padded_heads, 512)
+    assert torch.equal(result[:, :2], q)
+    allocates = pad_heads or cache_dtype == torch.uint8
+    assert (result.data_ptr() != q.data_ptr()) == allocates
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("last_rank", [True, False])
+@pytest.mark.parametrize(
+    ("method", "reserves"),
+    [
+        (None, False),
+        ("dspark", False),
+        ("mtp", True),
+        ("eagle", True),
+        ("eagle3", False),
+        ("draft_model", False),
+    ],
+)
+def test_deepseek_dspark_does_not_reserve_unused_mtp_residual(
+    monkeypatch, method, reserves, last_rank
+):
+    """Exercise target construction: DSpark takes aux states, MTP keeps its buffer."""
+    from tests.v1.spec_decode.utils import fake_speculative_config
+
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=last_rank)
+    monkeypatch.setattr(dsv4_model, "get_pp_group", lambda: group)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+    monkeypatch.setattr(
+        dsv4_model, "VocabParallelEmbedding", lambda *a, **k: nn.Identity()
+    )
+    monkeypatch.setattr(dsv4_model, "RMSNorm", lambda *a, **k: nn.Identity())
+    monkeypatch.setattr(
+        dsv4_model, "make_layers", lambda *a, **k: (0, 0, nn.ModuleList())
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(
+                vocab_size=8,
+                hidden_size=16,
+                hc_mult=4,
+                hc_eps=1e-6,
+                rms_norm_eps=1e-6,
+                index_topk=8,
+                num_hidden_layers=0,
+                num_hash_layers=0,
+                mlp_layer_types=[],
+            ),
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1 if last_rank else 2,
+            enable_expert_parallel=False,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        kernel_config=SimpleNamespace(moe_backend="auto", enable_jit_warmup=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        quant_config=None,
+        speculative_config=None
+        if method is None
+        else fake_speculative_config(
+            method=method,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        ),
+    )
+    target = dsv4_model.DeepseekV4Model(vllm_config=config)
+    residual = dsv4_model.DeepseekV4ForCausalLM.get_mtp_target_hidden_states(
+        SimpleNamespace(model=target)
+    )
+    if last_rank and reserves:
+        assert residual is not None
+        assert residual.shape == (32, 64)
+        assert residual.dtype == torch.bfloat16
+    else:
+        assert residual is None
 
 
 def test_dspark_mla_uses_compile_free_model_entrypoint():
