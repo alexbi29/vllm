@@ -65,6 +65,7 @@ from vllm.models.qwen4_exp.common.ple import (
     PLEShardOverlap,
     PLEVocabParallelEmbedding,
 )
+from vllm.models.qwen4_exp.nvidia import ngram_embedding as nvidia_ngram_embedding
 from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLEDeviceEmbedding,
@@ -1453,7 +1454,7 @@ def test_ple_pool_checkpoint_shards_and_cuda_graph(
         for source in ("disk", "host_memory")
         for fmt in ("bf16", "fp8", "nvfp4")
     ]
-    + [("pageable", "bf16")],
+    + [("pageable", "bf16"), ("disk_sync", "fp8")],
 )
 def test_host_staged_ple_matches_resident_table_under_graph_replay(
     monkeypatch, tmp_path, fmt, source
@@ -1463,18 +1464,22 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
     _save_ple_checkpoint(path, fmt)
     if source == "pageable":
         monkeypatch.setattr(current_platform, "is_pin_memory_available", lambda: False)
+    if source == "disk_sync":
+        # A build without the native reader stages behind a stream sync.
+        monkeypatch.setattr(nvidia_ngram_embedding, "_load_row_reader", lambda: None)
+    on_disk = source.startswith("disk")
     gather = _make_ple_from_checkpoint(
         monkeypatch,
         path,
         fmt,
-        disk_offload=source == "disk",
-        cpu_offload=source != "disk",
+        disk_offload=on_disk,
+        cpu_offload=not on_disk,
         device="cuda",
     )
     resident = _make_ple_from_checkpoint(
         monkeypatch, path, fmt, disk_offload=False, device="cuda"
     )
-    if source == "disk":
+    if on_disk:
         assert isinstance(gather.ngram_embedding, Qwen4ExpPLEDiskOffloadEmbedding)
         assert gather.ngram_embedding.weight.numel() == 0
     else:
@@ -1512,6 +1517,46 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
         graph.replay()
         expected = forward(resident)
         assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="host staging is CUDA-only")
+def test_disk_offload_serves_steps_queued_ahead_of_the_gpu(
+    monkeypatch, tmp_path
+) -> None:
+    """Steps queued before the GPU reaches them each get their own rows."""
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "fp8")
+    embedding = _make_ple_from_checkpoint(
+        monkeypatch, path, "fp8", disk_offload=True, device="cuda"
+    ).ngram_embedding
+    resident = _make_ple_from_checkpoint(
+        monkeypatch, path, "fp8", disk_offload=False, device="cuda"
+    ).ngram_embedding
+    if embedding._row_reader is None:
+        pytest.skip("fs_io_C was built without the row reader")
+    steps = torch.randint(0, 24, (16, 8, 2), device="cuda")
+    delay = torch.randn(4096, 4096, device="cuda")
+    outputs = []
+    torch.accelerator.synchronize()
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for _ in range(20):
+            delay = delay @ delay
+        for ids in steps:
+            embedding.copy_ids_to_host(ids)
+            assert embedding.enqueue_rows(len(ids))
+            outputs.append(embedding.staged_rows(len(ids)).clone())
+        # The GPU still runs the delay, so nothing above waited for it.
+        assert not torch.cuda.current_stream().query()
+        torch.cuda.current_stream().synchronize()
+    for ids, output in zip(steps, outputs, strict=True):
+        expected = resident(ids).flatten(-2)
+        assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+
+    embedding.copy_ids_to_host(torch.full((8, 2), 24, device="cuda"))
+    assert embedding.enqueue_rows(8)
+    torch.accelerator.synchronize()
+    with pytest.raises(OSError, match="PLE row read failed"):
+        embedding.enqueue_rows(8)
 
 
 @pytest.mark.parametrize(
