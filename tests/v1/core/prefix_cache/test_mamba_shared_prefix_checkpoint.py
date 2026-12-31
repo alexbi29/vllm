@@ -386,3 +386,34 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+@pytest.mark.parametrize("num_output_tokens", [8, 700])
+def test_shared_prefix_survives_a_decode_that_fills_the_prompt_block(num_output_tokens):
+    """Decoding past the end of the prompt's last block replaces its partial
+    keys by the full-block key. Siblings must still find where they diverge."""
+    block_size, hash_block_size, shared = 2048, 64, 1000
+    manager = _manager(block_size, hash_block_size)
+    stub = _stub(manager, block_size, hash_block_size)
+    stub.block_size = block_size
+    hits = []
+    for i in range(3):
+        suffix = [50_000 + i] * 500
+        request = make_request(
+            f"r{i}",
+            PREFIX[:shared] + suffix,
+            hash_block_size,
+            sha256,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        )
+        hits.append(manager.get_computed_blocks(request)[1])
+        _prefill(manager, stub, request)
+        for token in range(num_output_tokens):
+            request.append_output_token_ids(60_000 + token)
+            assert manager.allocate_slots(request, 1) is not None
+            request.num_computed_tokens += 1
+            _, retained = manager.take_kv_cache_block_copies()
+            manager.block_pool.free_blocks(retained)
+            manager.new_step_starts()
+        manager.free(request)
+    assert hits == [0, 0, shared // hash_block_size * hash_block_size]
