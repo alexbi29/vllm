@@ -584,7 +584,7 @@ def test_gemma4_mtp_reads_target_compact_norm(monkeypatch):
 
     norm = torch.randn(512, dtype=torch.bfloat16)
     target_impl = SimpleNamespace(
-        compact_k_norm=norm, num_heads=16, num_queries_per_kv=8, scale=1.0
+        compact_k_norm=norm, num_heads=16, num_kv_heads=2, scale=1.0
     )
     target = SimpleNamespace(
         impl=target_impl,
@@ -636,7 +636,7 @@ def test_gemma4_mtp_reads_target_compact_norm(monkeypatch):
     assert draft.attn_backend is Gemma4CompactBackend
     assert draft.impl.compact_k_norm is norm
     assert draft.impl.num_heads == 8
-    assert draft.impl.num_queries_per_kv == 4
+    assert draft.impl.num_heads // draft.impl.num_kv_heads == 4
     assert draft.impl.scale == 0.75
     assert draft.kv_sharing_target_layer_name == target_name
     assert target_impl.num_heads == 16

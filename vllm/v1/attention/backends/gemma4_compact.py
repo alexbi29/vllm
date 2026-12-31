@@ -40,7 +40,6 @@ def share_compact_kv_with_draft(
     draft_scale = draft.impl.scale
     draft_impl = copy(cast("Gemma4CompactImpl", target.impl))
     draft_impl.num_heads = draft.num_heads
-    draft_impl.num_queries_per_kv = draft.num_heads // draft.num_kv_heads
     draft_impl.scale = draft_scale
     draft_impl.kv_sharing_target_layer_name = target_layer_name
     if isinstance(draft_impl, Gemma4CompactRawImpl):
