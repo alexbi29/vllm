@@ -413,7 +413,8 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             quant_method = config.get("quant_algo")
 
             # "kv_cache_scheme" is a dict for FP8. Other algorithms, NVFP4 among
-            # them, would come as a bare string under "kv_cache_scheme".
+            # them, would come as a bare string under "kv_cache_scheme". Some
+            # checkpoints name the algorithm in "kv_cache_quant_algo" instead.
             kv_cache_scheme = config.get("kv_cache_scheme")
             if isinstance(kv_cache_scheme, dict) and (
                 kv_cache_scheme.get("type") == "float"
@@ -423,7 +424,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             elif isinstance(kv_cache_scheme, str):
                 kv_cache_quant_method = kv_cache_scheme
             else:
-                kv_cache_quant_method = None
+                kv_cache_quant_method = config.get("kv_cache_quant_algo")
 
             # ModelOpt checkpoints use either key across export versions.
             exclude_modules = config.get("ignore", config.get("exclude_modules", []))
@@ -1891,11 +1892,12 @@ _NVFP4_EMBEDDING_TIED = (
 
 
 class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
-    """W4A16 NVFP4 token embedding.
+    """NVFP4 token embedding.
 
-    Weights use the ModelOpt NVFP4 layout: two e2m1 values per byte (low nibble
-    first), one e4m3 scale per 16 values and a per-tensor fp32 scale. A lookup
-    gathers the packed rows and dequantizes only those.
+    Both W4A16_NVFP4 and NVFP4 checkpoint labels use this weight-only layout:
+    two e2m1 values per byte (low nibble first), one e4m3 scale per 16 values
+    and a per-tensor fp32 scale. A lookup gathers the packed rows and
+    dequantizes only those.
     """
 
     # Post-load processing only builds a constant lookup table.
@@ -2530,7 +2532,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             raise ValueError(f"{quant_algo} requires a linear or routed experts")
 
         if (
-            quant_algo == "W4A16_NVFP4"
+            quant_algo in ("W4A16_NVFP4", "NVFP4")
             and isinstance(layer, VocabParallelEmbedding)
             and not isinstance(layer, ParallelLMHead)
         ):

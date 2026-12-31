@@ -1,0 +1,74 @@
+--- a/sm120_blockscaled_mma_tma.hpp
++++ b/sm120_blockscaled_mma_tma.hpp
+@@ -256,3 +256,3 @@
+   static constexpr uint32_t TmaTransactionBytesMK = static_cast<uint32_t>(
+-    cutlass::bits_to_bytes(cosize(take<0,2>(SmemLayoutSFA{})) * cute::sizeof_bits_v<ElementSF>) +
++    cutlass::bits_to_bytes(cosize(take<0,2>(SmemLayoutSFA{})) * cute::sizeof_bits_v<ElementSF> * 3 / 4) +
+     cutlass::bits_to_bytes(size(take<0,2>(SmemLayoutA{})) * sizeof_bits<ElementA>::value));
+@@ -325,2 +325,3 @@
+     TMA_B tma_load_b;
++    int groups128;
+     TMA_SFA tma_load_sfa;
+@@ -383,2 +384,22 @@
+
++#if !defined(__CUDA_ARCH__)
++    // For aligned single-matrix calls, each 128-row group contains K/128
++    // strips. Transfer one or two 192-word strips per scale stage.
++    if ((int(M) % 128) || (int(K) % size<2>(TileShape{})) || int(L)!=1) {
++      throw std::invalid_argument("invalid scale6 shape");
++    }
++    auto* descriptor = const_cast<CUtensorMap*>(
++      tma_load_sfa.get_tma_descriptor());
++    cuuint64_t dims[] = {192, cuuint64_t(int(M) / 128) * cuuint64_t(int(K) / 128)};
++    cuuint64_t stride[] = {768};
++    cuuint32_t box[] = {192, uint32_t(size<2>(TileShape{})/128)};
++    cuuint32_t step[] = {1,1};
++    void* packed = const_cast<void*>(static_cast<void const*>(args.ptr_SFA));
++    if (cuTensorMapEncodeTiled(descriptor, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2, packed,
++          dims, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
++          CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
++          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
++      throw std::runtime_error("scale6 TMA descriptor rejected");
++    }
++#endif
+     return {
+@@ -386,2 +407,3 @@
+       tma_load_b,
++      int(K) / 128,
+       tma_load_sfa,
+@@ -679,4 +701,12 @@
+
+-        copy(params.tma_load_sfa.with(*tma_barrier), tAgSFA(_,_,_,*k_tile_iter), tAsSFA(_,_,_,write_stage));
++        // One contiguous strip for each 128-output x 128-reduction tile.
++        constexpr int pairs = size<2>(TileShape{}) / 128;
++        const int out_tile = int(m_coord);
++        const int strip = out_tile * params.groups128 + int(*k_tile_iter) * pairs;
++        static_assert(size<0>(TileShape{}) == 128);
++        auto* dst = shared_tensors.smem_SFA.begin() + write_stage * (pairs * 1024);
+         copy(params.tma_load_sfb.with(*tma_barrier), tBgSFB(_,_,_,*k_tile_iter), tBsSFB(_,_,_,write_stage));
++        auto const* map = params.tma_load_sfa.get_tma_descriptor();
++        cute::SM90_TMA_LOAD_2D::copy(map, tma_barrier,
++            uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL), dst, 0, strip);
+
+@@ -838,4 +868,20 @@
+       // Copy smem->rmem for SFA/SFB operand
+-      copy(tCsSFA_stage(_,_,k_block), tCrSFA_copy_view(_,_,k_block));
++      // Four scales per word. Each byte keeps six low bits and two bits from
++      // the fourth word. Decode both halves of each 128-row tile in registers.
++      const int kk = int(k_block);
++      constexpr int words_per_stage = (int(size<2>(TileShape{})) / 128) * 256;
+       copy(tCsSFB_stage(_,_,k_block), tCrSFB_copy_view(_,_,k_block));
++      auto* smem = shared_tensors.smem_SFA.begin();
++      auto* frag = &tCrSFA(0,0,kk);
++      static_assert(size<1>(tCrSFA)==2);
++      const int r = (thread_idx & 1)*8 + ((thread_idx >> 2) & 7) + ((thread_idx >> 5) & 3)*16;
++      auto const* sf = reinterpret_cast<uint32_t const*>(smem) + read_stage*words_per_stage + (kk/2)*192;
++      const uint32_t a = sf[r];
++      const uint32_t b = sf[r+64];
++      const uint32_t c = sf[r+128];
++      const uint32_t d = ((a >> 6) & 0x03030303u) | ((b >> 4) & 0x0c0c0c0cu) | ((c >> 2) & 0x30303030u);
++      const uint32_t low  = (((kk & 1) ? c : a) & 0x3f3f3f3fu) | 0x40404040u;
++      const uint32_t high = (((kk & 1) ? d : b) & 0x3f3f3f3fu) | 0x40404040u;
++      memcpy(frag, &low, 4);
++      memcpy(frag + 4, &high, 4);
+     };
