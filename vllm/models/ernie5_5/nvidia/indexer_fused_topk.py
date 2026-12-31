@@ -10,16 +10,16 @@ import contextlib
 import dataclasses
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from typing import Any, cast
 
 import torch
 
 import vllm.envs as envs
-from vllm import _custom_ops
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import num_compute_units
 
@@ -60,6 +60,8 @@ class _DeferredChunk:
     """A chunk's logits inputs, held until its top-k call."""
 
     placeholder_logits: torch.Tensor
+    starts: torch.Tensor
+    ends: torch.Tensor
     q: torch.Tensor
     q_scale: torch.Tensor | None
     kv: tuple[torch.Tensor, torch.Tensor]
@@ -222,18 +224,19 @@ def build_fused_topk_config(
 
 
 @contextlib.contextmanager
-def fused_topk_context(config: FusedTopkConfig | None) -> Iterator[None]:
+def fused_topk_context(config: FusedTopkConfig | None) -> Generator[None]:
     """Let the prefill hooks fuse this indexer's chunks."""
-    global _active_config
+    global _active_config, _deferred_chunk
     if config is None:
         yield
         return
-    previous_config = _active_config
+    previous_config, previous_chunk = _active_config, _deferred_chunk
+    _deferred_chunk = None
     _active_config = config
     try:
         yield
     finally:
-        _active_config = previous_config
+        _active_config, _deferred_chunk = previous_config, previous_chunk
 
 
 def _num_reqs_of_chunk(kv_cache_prefix: str, row_starts: torch.Tensor) -> int | None:
@@ -253,7 +256,9 @@ def _num_reqs_of_chunk(kv_cache_prefix: str, row_starts: torch.Tensor) -> int | 
     return None
 
 
-def _mqa_logits_hook(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits):
+def _mqa_logits_hook(
+    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype=torch.float32
+):
     """`fp8_fp4_mqa_logits` that defers large chunks to the fused top-k."""
     global _deferred_chunk
     config = _active_config
@@ -262,7 +267,7 @@ def _mqa_logits_hook(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits):
     num_kv_tokens = kv[0].shape[0]
     if (
         config is None
-        or clean_logits
+        or logits_dtype != torch.float32
         # Only split_prefill_chunks leaves a chunk over the logits budget.
         or not (
             should_fuse_chunk(num_heads, num_rows, num_kv_tokens)
@@ -273,65 +278,65 @@ def _mqa_logits_hook(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits):
     ):
         assert _orig_mqa_logits is not None
         return _orig_mqa_logits(
-            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=clean_logits
+            q,
+            kv,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_seqlen_k,
+            logits_dtype=logits_dtype,
         )
     # Proof that serving reaches the fused kernel, not just that it is set up.
     logger.info_once("HALOps fused top-k is scoring prefill chunks.")
     placeholder_logits = weights.new_empty((num_rows, 0))
     _deferred_chunk = _DeferredChunk(
-        placeholder_logits, q_values, q_scale, kv, weights, config.num_sms
+        placeholder_logits,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        q_values,
+        q_scale,
+        kv,
+        weights,
+        config.num_sms,
     )
     return placeholder_logits
 
 
-class _OpsWithFusedTopk:
-    """`vllm._custom_ops`, with the prefill top-k finishing deferred chunks."""
-
-    def __getattr__(self, name: str):
-        return getattr(_custom_ops, name)
+class _FusedPrefill:
+    """Consume deferred FP32 logits before the dense top-k and canonicalization."""
 
     @staticmethod
-    def top_k_per_row_prefill(
-        logits: torch.Tensor,
-        cu_seqlen_ks: torch.Tensor,
-        cu_seqlen_ke: torch.Tensor,
-        raw_topk_indices: torch.Tensor,
-        num_rows: int,
-        stride0: int,
-        stride1: int,
-        topk_tokens: int,
-    ) -> None:
+    def prefill_takes_bf16_logits(*args) -> bool:
+        return False
+
+    @staticmethod
+    def forward_prefill(logits, row_starts, row_ends, topk_indices, topk_tokens):
         global _deferred_chunk
         chunk = _deferred_chunk
-        if chunk is None or logits is not chunk.placeholder_logits:
-            _custom_ops.top_k_per_row_prefill(
-                logits,
-                cu_seqlen_ks,
-                cu_seqlen_ke,
-                raw_topk_indices,
-                num_rows,
-                stride0,
-                stride1,
-                topk_tokens,
-            )
-            return
+        assert chunk is not None and logits is chunk.placeholder_logits
         _deferred_chunk = None
         assert _fused_kernel is not None
-        # Row-relative indices with -1 padding, as top_k_per_row_prefill writes.
-        # A row shorter than top_k holds its keys, unordered, in the first columns.
+        # The selector receives compressed offsets. HALOps needs the original
+        # key spans, including the starting offset passed to the scorer.
         _fused_kernel(
             chunk.q,
             chunk.q_scale,
             chunk.kv,
             chunk.weights,
-            cu_seqlen_ks,
-            cu_seqlen_ke,
+            chunk.starts,
+            chunk.ends,
             None,
             topk_tokens,
             scores_bf16=False,
             num_sms=chunk.num_sms,
-            topk_indices=raw_topk_indices,
+            topk_indices=topk_indices,
         )
+
+
+def _get_indexer_topk(backend: str) -> Any:
+    if _active_config is not None and _deferred_chunk is not None:
+        return _FusedPrefill
+    return get_indexer_topk(backend)
 
 
 def _install_prefill_hooks() -> None:
@@ -344,14 +349,14 @@ def _install_prefill_hooks() -> None:
     from vllm.model_executor.layers import sparse_attn_indexer
 
     current = sparse_attn_indexer.fp8_fp4_mqa_logits
-    if getattr(current, "_ernie5_flashindexer", False):
+    if current is flashindexer._flashindexer_fp8_fp4_mqa_logits:
         # FlashIndexer narrows the heads first, so the fused top-k goes beneath it.
         _orig_mqa_logits = flashindexer._orig_mqa_logits
         flashindexer._orig_mqa_logits = _mqa_logits_hook
     else:
         _orig_mqa_logits = current
-        sparse_attn_indexer.fp8_fp4_mqa_logits = _mqa_logits_hook  # type: ignore[assignment]
-    sparse_attn_indexer.ops = _OpsWithFusedTopk()  # type: ignore[assignment]
+        sparse_attn_indexer.fp8_fp4_mqa_logits = _mqa_logits_hook  # ty: ignore[invalid-assignment]
+    sparse_attn_indexer.get_indexer_topk = _get_indexer_topk  # ty: ignore[invalid-assignment]
     _fused_kernel = mqa_logits_fused_topk
 
 

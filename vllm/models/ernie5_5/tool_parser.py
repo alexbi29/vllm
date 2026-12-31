@@ -96,7 +96,7 @@ def get_ernie5_structural_tag(
     return StructuralTag(format=body)
 
 
-class Ernie5ToolParser(Ernie5ParserToolAdapter):  # type: ignore[valid-type, misc]
+class Ernie5ToolParser(Ernie5ParserToolAdapter):  # ty: ignore[unsupported-base]
     supports_required_and_named = False
     structural_tag_model = "ernie5"
 

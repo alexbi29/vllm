@@ -825,7 +825,6 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 group_size=block_k,
                 expert_ends=expert_ends,
                 expert_alignment=expert_alignment,
-                row_indices=row_indices,
                 situ_betas=situ_betas,
             )
 

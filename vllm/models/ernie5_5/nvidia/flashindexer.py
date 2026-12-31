@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Generator, Iterable
 from typing import Any
 
 import torch
@@ -261,7 +261,7 @@ _orig_mqa_logits: Callable[..., Any] | None = None
 @contextlib.contextmanager
 def flashindexer_context(
     indexer: nn.Module, hidden: torch.Tensor, weights: torch.Tensor
-) -> Iterator[None]:
+) -> Generator[None]:
     """Publish one indexer's gate inputs to the patched prefill logits kernel."""
     global _inputs
     previous = _inputs
@@ -278,7 +278,7 @@ def flashindexer_context(
 
 
 def _flashindexer_fp8_fp4_mqa_logits(
-    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
+    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, logits_dtype=torch.float32
 ):
     """`fp8_fp4_mqa_logits` narrowed to the FlashIndexer heads of this chunk's rows."""
     inputs = _inputs
@@ -286,7 +286,13 @@ def _flashindexer_fp8_fp4_mqa_logits(
     if inputs is None:
         # Another model's indexer, or FlashIndexer off.
         return _orig_mqa_logits(
-            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=clean_logits
+            q,
+            kv,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            max_seqlen_k,
+            logits_dtype=logits_dtype,
         )
     q_values, q_sf = q
     # Proof that the selection ran, not just that the gate was built.
@@ -309,7 +315,8 @@ def _flashindexer_fp8_fp4_mqa_logits(
         w_sel,
         cu_seqlen_ks,
         cu_seqlen_ke,
-        clean_logits=clean_logits,
+        max_seqlen_k,
+        logits_dtype=logits_dtype,
     )
 
 
@@ -319,8 +326,7 @@ def patch_sparse_attn_indexer_flashindexer() -> None:
     from vllm.model_executor.layers import sparse_attn_indexer
 
     current = sparse_attn_indexer.fp8_fp4_mqa_logits
-    if getattr(current, "_ernie5_flashindexer", False):
+    if current is _flashindexer_fp8_fp4_mqa_logits:
         return
     _orig_mqa_logits = current
-    _flashindexer_fp8_fp4_mqa_logits._ernie5_flashindexer = True  # type: ignore[attr-defined]
-    sparse_attn_indexer.fp8_fp4_mqa_logits = _flashindexer_fp8_fp4_mqa_logits  # type: ignore[assignment]
+    sparse_attn_indexer.fp8_fp4_mqa_logits = _flashindexer_fp8_fp4_mqa_logits  # ty: ignore[invalid-assignment]

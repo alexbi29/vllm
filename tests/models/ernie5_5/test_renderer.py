@@ -154,7 +154,7 @@ def test_render_messages_encodes_segments():
     conversation, prompt = _renderer(tokenizer).render_messages(messages, params)
 
     assert conversation[0]["content"] == [{"type": "text", "text": "<user>"}]
-    assert prompt["prompt_token_ids"] == [
+    assert prompt.get("prompt_token_ids") == [
         1000 + len("<effort=high>"),
         1000 + len("<user>"),
         *map(ord, "<user>"),

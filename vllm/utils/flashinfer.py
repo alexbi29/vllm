@@ -604,7 +604,7 @@ def cache_flashinfer_sparse_mla_sm120_store_path() -> bool:
     if default_cache_path is None or not hasattr(_calibration, "_activate_store"):
         return False
 
-    class _ResolvedPath(type(pathlib.Path())):  # type: ignore[misc]
+    class _ResolvedPath(type(pathlib.Path())):  # ty: ignore[unsupported-base]
         # Already absolute and resolved: skip the per-call filesystem walk.
         def expanduser(self):
             return self

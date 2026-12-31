@@ -54,6 +54,7 @@ def test_mxfp8_only_for_b32_ue8m0(block, scale_fmt, expected):
     blackwell = current_platform.is_device_capability_family(100)
     assert isinstance(wrapped, Ernie5_5MXFP8Config) == (expected and blackwell)
     if wrapped is not base:
+        assert isinstance(wrapped, Ernie5_5MXFP8Config)
         assert wrapped.ignored_layers == base.ignored_layers
 
 

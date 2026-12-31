@@ -731,14 +731,13 @@ class Ernie5_5MixtureOfExperts(MixtureOfExperts):
 
     def set_moe_parameters(self, layers: Iterable[nn.Module]) -> None:
         self.num_expert_groups = 1
-        self.moe_layers: list[nn.Module] = []
         self.moe_mlp_layers = []
         for layer in layers:
             if isinstance(layer, Ernie5_5DecoderLayer) and isinstance(
                 layer.ffn, Ernie5_5MoE
             ):
                 self.moe_mlp_layers.append(layer.ffn)
-                self.moe_layers.append(layer.ffn.experts)
+        self.moe_layers = [mlp.experts for mlp in self.moe_mlp_layers]
         self.num_moe_layers = len(self.moe_layers)
         self.extract_moe_parameters(
             self.moe_mlp_layers[0] if self.moe_mlp_layers else None

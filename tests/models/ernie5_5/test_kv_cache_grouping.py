@@ -127,7 +127,10 @@ def test_row_aligned_dsa_blocks_drop_the_page_padding():
     dsa = groups[-1]
     groups[-1] = KVCacheGroup(
         {
-            name: _Spec(spec.page_size_bytes, row if spec.alignment > 1 else 1)
+            name: _Spec(
+                spec.page_size_bytes,
+                row if isinstance(spec, _Spec) and spec.alignment > 1 else 1,
+            )
             for name, spec in dsa.kv_cache_specs.items()
         },
         manager_config=dsa.manager_config,
