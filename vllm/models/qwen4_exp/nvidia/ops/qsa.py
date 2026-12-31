@@ -695,13 +695,13 @@ def _select_config(
             config is not None
             and config.kernel_config.qwen4_exp_sm120_qsa_prefill
             and use_prefill_config
-            and not is_fp8
         )
         mixed_qsa = is_fp8 and bf16_query and (num_kv_heads, group_size) == (2, 8)
         # One-split BF16 prefills, measured per query-group size: 12 query
         # heads per KV head (Qwen3.8-Flash-Next) take 4 warps; 8 (Qwen4-35B-A3B,
         # 16/2 heads at TP1 and 8/1 at TP2) take 1 warp, 16-18% faster than
-        # the default table from 2048 rows at TP1 and 4096 rows at TP2.
+        # the default table from 2048 rows at TP1 and 4096 rows at TP2. The
+        # same plan is 6-11% faster for FP8 caches at these sizes.
         if (
             sm120_prefill
             and group_size is not None
@@ -712,7 +712,7 @@ def _select_config(
             )
         ):
             BLOCK_N, target_splits, num_warps = 32, 1, 1
-        elif sm120_prefill and num_kv_heads == 2 and num_rows >= 2048:
+        elif sm120_prefill and not is_fp8 and num_kv_heads == 2 and num_rows >= 2048:
             BLOCK_N, target_splits, num_warps = 32, 1, 4
         # Mixed-precision MTP3 verification and full prefill chunks.
         elif mixed_qsa and num_rows == 64 and not use_prefill_config:
