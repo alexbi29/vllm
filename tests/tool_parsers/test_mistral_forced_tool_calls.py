@@ -60,7 +60,9 @@ def _chat(tokenizer, tool_choice, **kwargs) -> ChatCompletionRequest:
         tool_choice=tool_choice,
         **kwargs,
     )
-    return MistralParser(tokenizer, request.tools).adjust_request(request)
+    adjusted = MistralParser(tokenizer, request.tools).adjust_request(request)
+    assert isinstance(adjusted, ChatCompletionRequest)
+    return adjusted
 
 
 def _responses(tokenizer, tool_choice, **kwargs) -> ResponsesRequest:
@@ -71,7 +73,9 @@ def _responses(tokenizer, tool_choice, **kwargs) -> ResponsesRequest:
         tool_choice=tool_choice,
         **kwargs,
     )
-    return MistralParser(tokenizer, request.tools).adjust_request(request)
+    adjusted = MistralParser(tokenizer, request.tools).adjust_request(request)
+    assert isinstance(adjusted, ResponsesRequest)
+    return adjusted
 
 
 def _grammar(request) -> str:

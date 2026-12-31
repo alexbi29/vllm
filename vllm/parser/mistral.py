@@ -512,6 +512,7 @@ class MistralParser(ParserEngine):
         tool_choice: Any = request.tool_choice
         if isinstance(tool_choice, ToolChoiceFunction):
             tool_choice = {"type": "function", "function": {"name": tool_choice.name}}
+        assert is_mistral_tokenizer(self.model_tokenizer)
         grammar_factory = self.model_tokenizer.grammar_factory
         try:
             grammar = grammar_factory.get_grammar_for_chat_request(

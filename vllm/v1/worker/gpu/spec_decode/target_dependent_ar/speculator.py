@@ -152,13 +152,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         skip_attn: bool,
         batch_desc: Any,
     ) -> None:
+        if self.use_q_only_drafting:
+            # prepare_q_only_decode_inputs already ran in propose().
+            return
         if self.pcp_manager is not None:
             self._mark_padding(
                 input_batch.is_padding[self.last_token_indices[:num_reqs]]
             )
-        if self.use_q_only_drafting:
-            # prepare_q_only_decode_inputs already ran in propose().
-            return
         _prepare_decode_inputs_kernel[(num_reqs + 1,)](
             self.draft_tokens[:num_reqs, 0],
             self.draft_tokens.stride(0),

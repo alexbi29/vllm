@@ -1063,7 +1063,13 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
                 activation=activation,
                 expert_ends=grouped_layout if use_psum_layout else None,
                 expert_alignment=align_used if use_psum_layout else 0,
-                row_indices=inv_perm.reshape(-1) if topk_ids.size(0) <= 128 else None,
+                row_indices=(
+                    inv_perm.reshape(-1)
+                    if not use_psum_layout
+                    and inv_perm is not None
+                    and topk_ids.size(0) <= 128
+                    else None
+                ),
             )
 
             # FC2: FP8 activations x FP4 weights

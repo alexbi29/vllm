@@ -86,7 +86,7 @@ def unhooked(monkeypatch):
     monkeypatch.setattr(
         sparse_attn_indexer, "fp8_fp4_mqa_logits", deep_gemm.fp8_fp4_mqa_logits
     )
-    monkeypatch.setattr(sparse_attn_indexer, "ops", _custom_ops)
+    monkeypatch.setattr(sparse_attn_indexer, "get_indexer_topk", fused.get_indexer_topk)
     monkeypatch.setattr(flashindexer, "_orig_mqa_logits", None)
     monkeypatch.setattr(fused, "_orig_mqa_logits", None)
     monkeypatch.setattr(fused, "_fused_kernel", None)
@@ -129,21 +129,15 @@ def test_fused_top_k_is_off_unless_the_env_enables_it(monkeypatch, env):
 
 def test_hooks_pass_other_chunks_through(monkeypatch):
     logits_calls: list[dict] = []
-    topk_calls: list = []
 
     def fake_logits(*args, **kwargs):
         logits_calls.append(kwargs)
         return "logits"
 
     monkeypatch.setattr(fused, "_orig_mqa_logits", fake_logits)
-    monkeypatch.setattr(
-        fused,
-        "_custom_ops",
-        SimpleNamespace(top_k_per_row_prefill=lambda *args: topk_calls.append(args)),
-    )
     q = (torch.empty(4096, 64, 0), None)
     kv = (torch.empty(32768, 0), None)
-    args = (q, kv, "w", "ks", "ke", False)
+    args = (q, kv, "w", "ks", "ke", 32768)
     # Another model's indexer, or HALOps unavailable.
     assert fused._mqa_logits_hook(*args) == "logits"
     config = fused.FusedTopkConfig(PREFIX, "fp8", 64, HEAD_DIM, TOPK, 148)
@@ -155,9 +149,8 @@ def test_hooks_pass_other_chunks_through(monkeypatch):
         monkeypatch.setattr(fused, "_num_reqs_of_chunk", lambda *_: 1)
         small_q = (torch.empty(512, 64, 0), None)
         assert fused._mqa_logits_hook(small_q, *args[1:]) == "logits"
-    assert logits_calls == [{"clean_logits": False}] * 3
-    fused._OpsWithFusedTopk.top_k_per_row_prefill("logits", 1, 2, 3, 4, 5, 6, 7)
-    assert topk_calls == [("logits", 1, 2, 3, 4, 5, 6, 7)]
+    assert logits_calls == [{"logits_dtype": torch.float32}] * 3
+    assert fused._get_indexer_topk("auto") is fused.get_indexer_topk("auto")
 
 
 def test_hooks_fuse_over_budget_chunks_below_the_win_thresholds(monkeypatch):
@@ -172,9 +165,24 @@ def test_hooks_fuse_over_budget_chunks_below_the_win_thresholds(monkeypatch):
     config = fused.FusedTopkConfig(PREFIX, "fp8", 64, HEAD_DIM, TOPK, 148)
     with fused.fused_topk_context(config):
         assert not fused.should_fuse_chunk(64, 1024, 32768)
-        logits = fused._mqa_logits_hook(q, kv, torch.empty(1024, 64), 0, 0, False)
-    assert logits.shape == (1024, 0)
-    assert fused._deferred_chunk.placeholder_logits is logits
+        starts, ends = torch.tensor([11]), torch.tensor([32768])
+        calls = []
+        monkeypatch.setattr(
+            fused, "_fused_kernel", lambda *a, **kw: calls.append((a, kw))
+        )
+        logits = fused._mqa_logits_hook(
+            q, kv, torch.empty(1024, 64), starts, ends, 32768
+        )
+        assert logits.shape == (1024, 0)
+        selector = fused._get_indexer_topk("auto")
+        assert not selector.prefill_takes_bf16_logits(logits, TOPK, 1)
+        out = torch.empty(0)
+        selector.forward_prefill(logits, None, ends - starts, out, TOPK)
+        assert len(calls) == 1
+        args, kwargs = calls[0]
+        assert args[4] is starts and args[5] is ends
+        assert kwargs["topk_indices"] is out
+        assert fused._get_indexer_topk("auto") is fused.get_indexer_topk("auto")
 
 
 def _split(seq_lens, query_lens, request_offset=0):
@@ -319,7 +327,9 @@ def test_fused_top_k_runs_beneath_flashindexer(unhooked, gate_first):
     assert flashindexer._orig_mqa_logits is fused._mqa_logits_hook
     assert fused._orig_mqa_logits is deep_gemm.fp8_fp4_mqa_logits
     # Every other custom op still reaches vLLM's.
-    assert isinstance(sparse_attn_indexer.ops, fused._OpsWithFusedTopk)
+    assert sparse_attn_indexer.get_indexer_topk("auto") is fused.get_indexer_topk(
+        "auto"
+    )
     assert (
         sparse_attn_indexer.ops.cp_gather_indexer_k_quant_cache
         is _custom_ops.cp_gather_indexer_k_quant_cache
@@ -351,7 +361,7 @@ def _chunk(qkv_dtype: str, num_heads: int, num_rows: int, num_kv: int, head: boo
 
 
 def _reference_top_k(q, kv, weights, ks, ke) -> torch.Tensor:
-    logits = deep_gemm.fp8_fp4_mqa_logits(q, kv, weights, ks, ke, clean_logits=False)
+    logits = deep_gemm.fp8_fp4_mqa_logits(q, kv, weights, ks, ke, kv[0].shape[0])
     out = torch.full((ks.numel(), TOPK), -1, dtype=torch.int32, device="cuda")
     _custom_ops.top_k_per_row_prefill(
         logits, ks, ke, out, ks.numel(), logits.stride(0), logits.stride(1), TOPK
@@ -362,13 +372,13 @@ def _reference_top_k(q, kv, weights, ks, ke) -> torch.Tensor:
 def _hooked_top_k(q, kv, weights, ks, ke) -> torch.Tensor:
     """The vLLM prefill loop's two calls, through whatever hooks are installed."""
     logits = sparse_attn_indexer.fp8_fp4_mqa_logits(
-        q, kv, weights, ks, ke, clean_logits=False
+        q, kv, weights, ks, ke, kv[0].shape[0]
     )
     # Deferred to the top-k call instead of materialized.
     assert logits.numel() == 0
     out = torch.full((ks.numel(), TOPK), 7, dtype=torch.int32, device="cuda")
-    sparse_attn_indexer.ops.top_k_per_row_prefill(
-        logits, ks, ke, out, ks.numel(), logits.stride(0), logits.stride(1), TOPK
+    sparse_attn_indexer.get_indexer_topk("auto").forward_prefill(
+        logits, None, ke - ks, out, TOPK
     )
     return out
 

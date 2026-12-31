@@ -184,7 +184,11 @@ def test_prefill_releases_logits_before_allocating_next_chunk(monkeypatch):
         output.copy_(logits.topk(2, dim=-1).indices)
 
     monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", allocate_logits)
-    monkeypatch.setattr(sparse_indexer.ops, "top_k_per_row_prefill", select)
+    # The lifetime test uses CPU logits. Stub the whole GPU selection step,
+    # including the canonicalization pass after the top-k kernel.
+    monkeypatch.setattr(
+        sparse_indexer.get_indexer_topk("auto"), "forward_prefill", select
+    )
     output = torch.empty((4, 2), dtype=torch.int32)
     with override_forward_context(context):
         result = sparse_indexer.sparse_attn_indexer(

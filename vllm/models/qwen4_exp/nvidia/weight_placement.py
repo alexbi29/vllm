@@ -101,6 +101,7 @@ def quantize_dense_fp8(
         # only the model dtype while the model itself is being built.
         method.out_dtype = weight.dtype
         module.weight_block_size = method.weight_block_size
+        assert method.activation_quant_key is not None
         method.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=method.activation_quant_key,
             weight_quant_key=method.weight_quant_key,

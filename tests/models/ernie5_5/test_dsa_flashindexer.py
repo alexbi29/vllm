@@ -75,10 +75,14 @@ def test_patched_logits_kernel_passes_other_models_through():
     flashindexer._orig_mqa_logits = lambda *args, **kwargs: calls.append((args, kwargs))
     try:
         assert flashindexer._inputs is None
-        flashindexer._flashindexer_fp8_fp4_mqa_logits("q", "kv", "w", "ks", "ke", False)
+        flashindexer._flashindexer_fp8_fp4_mqa_logits(
+            "q", "kv", "w", "ks", "ke", 64, logits_dtype=torch.bfloat16
+        )
     finally:
         flashindexer._orig_mqa_logits = original
-    assert calls == [(("q", "kv", "w", "ks", "ke"), {"clean_logits": False})]
+    assert calls == [
+        (("q", "kv", "w", "ks", "ke", 64), {"logits_dtype": torch.bfloat16})
+    ]
 
 
 def test_a_missing_checkpoint_gate_is_not_served_random_init():
@@ -152,6 +156,7 @@ def test_fused_selection_matches_a_torch_reference(
         w_sel[want_clear], want_w[want_clear], rtol=2e-2, atol=1e-3
     )
     if mxfp4:
+        assert q_sf_sel is not None and want_sf is not None
         assert torch.equal(q_sf_sel[want_clear], want_sf[want_clear])
     else:
         assert q_sf_sel is None

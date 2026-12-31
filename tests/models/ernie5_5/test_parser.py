@@ -178,6 +178,7 @@ def test_parse_keeps_text_after_tool_call(mock_tokenizer, mock_request, tools):
     )
     assert reasoning == "Think."
     assert content == "After."
+    assert tool_calls is not None
     assert [tc.name for tc in tool_calls] == ["get_weather", "get_time"]
 
 
