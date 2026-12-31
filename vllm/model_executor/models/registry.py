@@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
     "Ernie5_5_MoeForCausalLM": ("vllm.models.ernie5_5.nvidia", "Ernie5_5ForCausalLM"),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
+    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
     "EkaV1ForCausalLM": ("eka_v1", "EkaV1ForCausalLM"),
     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
