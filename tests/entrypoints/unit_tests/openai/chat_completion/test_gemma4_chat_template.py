@@ -45,7 +45,7 @@ REASONED = {
 )
 def test_no_think_generation_boundary(messages, suffix):
     rendered = (
-        Environment()
+        Environment(extensions=["jinja2.ext.loopcontrols"])
         .from_string(TEMPLATE.read_text())
         .render(
             messages=messages,
