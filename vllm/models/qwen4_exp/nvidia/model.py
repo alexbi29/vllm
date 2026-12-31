@@ -104,6 +104,7 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .shortlist_head import enable_shortlist_head
 from .weight_placement import move_embedding_to_host, quantize_dense_fp8
 
 
@@ -1078,6 +1079,11 @@ class Qwen4ExpForCausalLM(
                 tp_replicated=True,
             ),
         )
+
+    def process_weights_after_loading(self) -> None:
+        margin = self.vllm_config.kernel_config.qwen4_exp_shortlist_lm_head_margin
+        if margin is not None and isinstance(self.lm_head, ParallelLMHead):
+            enable_shortlist_head(self.lm_head, margin)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
