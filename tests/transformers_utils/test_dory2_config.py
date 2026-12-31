@@ -85,14 +85,18 @@ def test_request_loop_budget_rejects_invalid_counts(count):
 
 def test_request_cache_salt_preserves_default_and_isolates_budgets():
     config = Dory2Config(n_recurrent_loops=4)
-    assert config.request_cache_salt(None, "caller") == "caller"
-    assert config.request_cache_salt({"num_loops": 4}, "caller") == "caller"
+    assert config.request_cache_salt(None, None) is None
+    salt = config.request_cache_salt(None, "caller")
+    assert salt is not None and salt != "caller"
+    assert config.request_cache_salt({"num_loops": 4}, "caller") == salt
     salts = {
         config.request_cache_salt({"num_loops": count}, caller)
         for count in range(1, 5)
         for caller in (None, "caller", "other")
     }
     assert len(salts) == 12
+    two_loop_salt = config.request_cache_salt({"num_loops": 2}, None)
+    assert config.request_cache_salt(None, two_loop_salt) != two_loop_salt
 
 
 @pytest.mark.parametrize(
@@ -122,8 +126,10 @@ def test_per_tensor_quantization_roundtrip(tmp_path):
 
 def test_fold_loop_conditioning_serves_one_loop_count():
     config = Dory2Config(n_recurrent_loops=4, fold_loop_conditioning=True)
-    assert config.request_cache_salt(None, "caller") == "caller"
-    assert config.request_cache_salt({"num_loops": 4}, "caller") == "caller"
+    assert config.request_cache_salt(None, None) is None
+    salt = config.request_cache_salt(None, "caller")
+    assert salt is not None and salt != "caller"
+    assert config.request_cache_salt({"num_loops": 4}, "caller") == salt
     for count in (1, 2, 3):
         with pytest.raises(VLLMValidationError, match="num_loops"):
             config.request_cache_salt({"num_loops": count}, "caller")
