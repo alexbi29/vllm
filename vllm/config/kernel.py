@@ -519,6 +519,13 @@ class KernelConfig:
     qwen4_exp_sm120_hc_up_mix: bool = False
     """Fuse measured BF16 HC up projections and stream mixing on SM120."""
 
+    qwen4_exp_shortlist_lm_head_margin: float | None = Field(default=None, gt=0)
+    """Compute Qwen4Exp's target logits with an NVFP4 copy of the BF16 lm_head,
+    then again with the BF16 weight for every token within this many logits of
+    its row's best; the less likely tail stays approximate. 12 is a good value:
+    the copy is off by up to about 2. Adds the copy's memory (0.27 GiB for
+    Qwen4-35B-A3B); saves most of the head's read on small decode steps."""
+
     embed_tokens_host: bool = False
     """Keep the input embedding table in pinned host memory, read in place by the
     GPU through UVA, for models that support it (DeepSeek-V4, ERNIE 5.5). A
