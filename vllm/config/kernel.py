@@ -514,7 +514,7 @@ class KernelConfig:
     Qwen4-35B-A3B experts at TP1 and TP2."""
 
     qwen4_exp_sm120_qsa_prefill: bool = False
-    """Use one-split BF16 QSA prefills for two KV heads on SM120."""
+    """Use measured one-split QSA prefills for BF16 and FP8 KV caches on SM120."""
 
     qwen4_exp_sm120_hc_up_mix: bool = False
     """Fuse measured BF16 HC up projections and stream mixing on SM120."""

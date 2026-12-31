@@ -2091,6 +2091,12 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(
             4096, 8, 1, 1088, True, 63, "bf16", True, id="sm120_group8_tp2_r4096"
         ),
+        pytest.param(
+            2048, 16, 2, 1088, True, 63, "fp8", True, id="sm120_group8_tp1_r2048_fp8"
+        ),
+        pytest.param(
+            4096, 8, 1, 1088, True, 63, "fp8", True, id="sm120_group8_tp2_r4096_fp8"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
         pytest.param(1, 24, 2, 1600, True, 2, "fp8", False, id="tp1_r1_fp8"),
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", False, id="tp1_r128_fp8"),
@@ -2230,6 +2236,7 @@ def test_qsa_sparse_paged_attention_correctness(
                     num_kv_heads,
                     True,
                     selection_width,
+                    is_fp8=kv != "bf16",
                     group_size=num_query_heads // num_kv_heads,
                 )[3]
                 == 1
@@ -3217,9 +3224,12 @@ def _sm120_qsa_config(prefill_option, *args, **kwargs):
         (1, 4096, (32, 1, 1)),
     ],
 )
-def test_group8_prefill_takes_one_split_one_warp(sm120_host, kv_heads, rows, expected):
+@pytest.mark.parametrize("is_fp8", [False, True])
+def test_group8_prefill_takes_one_split_one_warp(
+    sm120_host, kv_heads, rows, expected, is_fp8
+):
     assert (
-        _sm120_qsa_config(True, rows, kv_heads, True, SM120_CONFIG_WIDTH, False, 8)
+        _sm120_qsa_config(True, rows, kv_heads, True, SM120_CONFIG_WIDTH, is_fp8, 8)
         == expected
     )
 
@@ -3246,16 +3256,19 @@ def test_flash_next_group12_keeps_its_four_warp_plan(sm120_host):
 
 
 @pytest.mark.parametrize(
-    ("prefill_option", "use_prefill_config", "is_fp8"),
-    [(False, True, False), (True, False, False), (True, True, True)],
+    ("prefill_option", "use_prefill_config", "is_fp8", "group_size"),
+    [
+        (False, True, False, 8),
+        (True, False, False, 8),
+        (True, False, True, 8),
+        # The one-split plan for 12 query heads per KV head is BF16-only.
+        (True, True, True, 12),
+    ],
 )
-def test_option_off_decode_and_fp8_keep_the_default_table(
-    sm120_host, prefill_option, use_prefill_config, is_fp8
+def test_option_off_decode_and_fp8_group12_keep_the_default_table(
+    sm120_host, prefill_option, use_prefill_config, is_fp8, group_size
 ):
-    tuned = _sm120_qsa_config(
-        prefill_option, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
-    )
-    default = _sm120_qsa_config(
-        False, 4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, 8
-    )
+    args = (4096, 2, use_prefill_config, SM120_CONFIG_WIDTH, is_fp8, group_size)
+    tuned = _sm120_qsa_config(prefill_option, *args)
+    default = _sm120_qsa_config(False, *args)
     assert tuned == default
