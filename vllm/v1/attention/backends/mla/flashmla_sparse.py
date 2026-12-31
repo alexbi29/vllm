@@ -210,6 +210,11 @@ class FlashMLASparseBackend(AttentionBackend):
         # The FP8 decode kernel's unsplit path; SM90 has none.
         return current_platform.is_device_capability_family(100)
 
+    @classmethod
+    def supports_sink(cls) -> bool:
+        # Both FlashMLA sparse kernels take a per-head `attn_sink`.
+        return True
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         if (
@@ -850,6 +855,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # MLA Specific Arguments
         topk_indices_buffer: torch.Tensor | None = None,
         indexer: "Indexer | None" = None,
+        sinks: torch.Tensor | None = None,
         **mla_args,
     ) -> None:
         super().__init__(
@@ -868,6 +874,24 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             **mla_args,
         )
         self.softmax_scale = scale
+        # Per-head attention sink (natural-log logit, float32), folded into the
+        # softmax denominator by the kernels. A cross-rank LSE merge would add
+        # it once per rank, so context parallelism is not supported with it.
+        if sinks is not None:
+            assert sinks.shape == (num_heads,) and sinks.dtype == torch.float32, (
+                f"sinks must be float32 [{num_heads}], got "
+                f"{sinks.dtype} {tuple(sinks.shape)}"
+            )
+            parallel_config = get_current_vllm_config().parallel_config
+            if (
+                parallel_config.decode_context_parallel_size > 1
+                or parallel_config.prefill_context_parallel_size > 1
+            ):
+                raise NotImplementedError(
+                    "FLASHMLA_SPARSE attention sinks do not support context "
+                    "parallelism."
+                )
+        self.sinks = sinks
         # Keep padded workspaces for kernels without small-head support.
         self.prefill_padding = 64
         # The SM90 sparse decode kernel asserts `topk_length == nullptr` for the
@@ -1569,6 +1593,18 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # DCP combines (reduce_scatter, direct A2A) need packed heads.
         return out.contiguous(), lse
 
+    def _padded_sinks(self, kernel_heads: int) -> torch.Tensor | None:
+        """The sink for a kernel call over `kernel_heads` (padded) heads.
+
+        Built per call so it follows weights loaded after construction; the
+        padded lanes get -inf, a no-op sink.
+        """
+        if self.sinks is None or kernel_heads == self.sinks.shape[0]:
+            return self.sinks
+        padded = self.sinks.new_full((kernel_heads,), float("-inf"))
+        padded[: self.sinks.shape[0]] = self.sinks
+        return padded
+
     def _fp8_flash_mla_kernel(
         self,
         q: torch.Tensor,
@@ -1606,6 +1642,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             is_fp8_kvcache=True,
             indices=topk_indices,
             softmax_scale=self.softmax_scale,
+            attn_sink=self._padded_sinks(q.size(2)),
             topk_length=topk_length,
             enable_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             **({"fp32_kv_scales": True} if self.fp32_kv_scales else {}),
@@ -1707,6 +1744,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             kv_c_and_k_pe_cache,
             topk_indices,
             self.softmax_scale,
+            attn_sink=self._padded_sinks(q.shape[1]),
             topk_length=topk_length,
             out=out,
         )
