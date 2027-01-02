@@ -32,6 +32,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     HasInnerState,
@@ -104,6 +105,7 @@ from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .repeated_block import share_repeated_block
 
 
 def without_modelopt_fp4(
@@ -1105,6 +1107,7 @@ class Qwen4ExpForConditionalGeneration(
     HasInnerState,
     SupportsHCSP,
     Qwen4ExpMixtureOfExperts,
+    WeightReloadValidator,
     SupportsReplaySSM,
 ):
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
@@ -1138,6 +1141,22 @@ class Qwen4ExpForConditionalGeneration(
             )
 
         self.config = config
+        self.repeated_block = getattr(config, "qwen4_repeated_block", None)
+        if self.repeated_block is not None:
+            parallel = vllm_config.parallel_config
+            offload = vllm_config.offload_config
+            if (
+                parallel.pipeline_parallel_size != 1
+                or parallel.enable_eplb
+                or vllm_config.weight_transfer_config is not None
+                or vllm_config.lora_config is not None
+                or offload.uva.cpu_offload_gb
+                or offload.prefetch.offload_group_size
+            ):
+                raise ValueError(
+                    "qwen4_repeated_block requires static weights without pipeline "
+                    "parallelism, EPLB, weight transfer, LoRA or weight offloading"
+                )
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.language_model_only = multimodal_config.language_model_only
@@ -1206,7 +1225,13 @@ class Qwen4ExpForConditionalGeneration(
             )
         self.set_moe_parameters(self.language_model.model.layers)
 
+    def validate_weight_reload(self) -> None:
+        if self.repeated_block is not None:
+            raise RuntimeError("Restart to update weights with qwen4_repeated_block")
+
     def process_weights_after_loading(self) -> None:
+        if self.repeated_block is not None:
+            share_repeated_block(self.language_model.model.layers, self.repeated_block)
         if self.use_deepstack and self.deepstack_input_embeds[0].is_meta:
             self.deepstack_input_embeds = [
                 torch.zeros_like(embed, device=self.visual.device)
