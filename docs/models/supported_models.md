@@ -695,6 +695,21 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Repeated decoder blocks on Qwen4 (NVIDIA)"
+
+    For a checkpoint with an unrolled repeated block, set
+    `--hf-overrides '{"qwen4_repeated_block":[16,4,3]}'` to share identical
+    frozen weights. The three numbers are the zero-based first layer, block
+    width and total number of passes. This example compares layers 20–23 and
+    24–27 with layers 16–19. Each pass keeps its own attention cache and
+    recurrent state. Every layer still runs.
+
+    Sharing is off by default. It compares bytes after kernel packing, so the
+    model must fit during loading. Parameters that differ keep their own
+    storage. Use static weights without pipeline parallelism, expert load
+    balancing, weight transfer, LoRA or weight offloading. Restart the worker
+    to change weights.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on

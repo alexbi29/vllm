@@ -631,6 +631,7 @@ steps:
       pytest -v -s
       tests/models/qwen4_exp/test_hc_ops.py
       tests/models/qwen4_exp/test_qsa_prepare.py
+      tests/models/qwen4_exp/test_repeated_block.py
       tests/models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
     - pytest -v -s tests/models/qwen4_exp/test_row_reader.py
