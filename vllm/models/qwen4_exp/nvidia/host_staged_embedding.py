@@ -92,6 +92,14 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         for staging, host in self._planes.values():
             self._copy(staging[:num_tokens], host[:num_tokens])
 
+    def enqueue_rows(self, num_tokens: int) -> bool:
+        """Stage this step's rows in stream order, without a host sync.
+
+        Returns False when unsupported; the caller then syncs the stream and
+        calls `stage_rows`.
+        """
+        return False
+
     @abstractmethod
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         """Fill the host buffers in the token and head order of `ids`."""

@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
+import importlib
 import mmap
 import os
 from collections.abc import Iterable
+from typing import Any
 
 import torch
 from torch import nn
@@ -13,6 +15,7 @@ from transformers import Qwen4ExpTextConfig
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
+from vllm.distributed.pp_transport.copy_engine import _CudaCopyEngines
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -41,7 +44,21 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostStagedEmbedding,
 )
 
+
+def _load_row_reader() -> Any:
+    """The native row reader's module, or None if this build lacks it."""
+    try:
+        module = importlib.import_module("vllm.fs_io_C")
+    except ImportError:
+        return None
+    return module if hasattr(module, "row_reader_create") else None
+
+
 logger = init_logger(__name__)
+
+# Threads that help the row reader's own thread with a prefill chunk's rows.
+# It reads a decode step's rows alone.
+_ROW_READER_THREADS = 7
 
 __all__ = [
     "Qwen4ExpPLEDeviceEmbedding",
@@ -89,6 +106,11 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._row_reader_lib: Any = None
+        self._row_reader = None
+        # Steps whose ids the stream has copied out, and whose rows are ready.
+        self._reader_flags: torch.Tensor | None = None
+        self._reader_seq = 0
 
     def allocate_embedding_weight(
         self,
@@ -146,6 +168,44 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             self._sources[name] = (fds, bases)
         self._shards.clear()
         self._bound = True
+        self._row_reader_lib = _load_row_reader() if self._pin_memory else None
+        if self._row_reader_lib is not None:
+            self._reader_flags = torch.zeros(2, dtype=torch.long, pin_memory=True)
+            self._row_reader = self._row_reader_lib.row_reader_create(
+                [
+                    (
+                        *(source.tolist() for source in self._sources[name]),
+                        host.shape[-1] * host.element_size(),
+                        host.data_ptr(),
+                    )
+                    for name, (_, host) in self._planes.items()
+                ],
+                self._shard_size,
+                self.org_vocab_size,
+                _ROW_READER_THREADS,
+                self._reader_flags.data_ptr(),
+            )
+            logger.info_once("PLE disk rows are read in stream order.")
+
+    def enqueue_rows(self, num_tokens: int) -> bool:
+        if self._row_reader is None or self._reader_flags is None:
+            return False
+        if error := self._row_reader_lib.row_reader_take_error(self._row_reader):
+            raise OSError(error, f"PLE row read failed: {os.strerror(error)}")
+        self._reader_seq += 1
+        # The stream runs this step's id copy, row reads and row copy after the
+        # previous step's, so the host buffers are free to reuse.
+        ids = self._host_ids[:num_tokens]
+        self._row_reader_lib.row_reader_submit(
+            self._row_reader, ids.data_ptr(), ids.numel(), self._reader_seq
+        )
+        stream = torch.cuda.current_stream()
+        requested = self._reader_flags.data_ptr()
+        _CudaCopyEngines.write_flag(stream, requested, self._reader_seq)
+        _CudaCopyEngines.wait_flag(stream, requested + 8, self._reader_seq)
+        for staging, host in self._planes.values():
+            self._copy(staging[:num_tokens], host[:num_tokens])
+        return True
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
@@ -774,17 +834,21 @@ def stage_host_rows(
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
 ) -> None:
-    """Stage host-side PLE rows for one step behind one stream sync.
+    """Stage host-side PLE rows for one step.
 
     The ids hash this step's tokens, which the previous step samples on the
-    GPU, so the host read has to wait for them.
+    GPU, so the host read has to wait for them: in stream order where the
+    embedding supports it, else behind one stream sync.
     """
     num_tokens = input_ids.shape[0]
     for module, embedding in modules:
         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
         embedding.copy_ids_to_host(ids)
+    pending = [e for _, e in modules if not e.enqueue_rows(num_tokens)]
+    if not pending:
+        return
     if input_ids.device.type != "cpu":
         with gpu_sync_allowed():
             torch.accelerator.current_stream().synchronize()
-    for _, embedding in modules:
+    for embedding in pending:
         embedding.stage_rows(num_tokens)
