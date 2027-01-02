@@ -10,6 +10,7 @@ import torch
 
 import vllm.utils.humming as _hm
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
@@ -39,6 +40,8 @@ from vllm.model_executor.utils import (
 
 if TYPE_CHECKING:
     from vllm.utils.humming import BaseInputSchema, LayerConfig
+
+logger = init_logger(__name__)
 
 # A param the conversion leaves unused keeps its loaded data, retired, when it is
 # at most this fraction of the largest converted tensor (scalars, per-tensor and
@@ -242,6 +245,30 @@ def prepare_humming_linear(
     )
 
 
+def _invariant_mxfp8_tuning(config: "LayerConfig") -> str | None:
+    """Retain SM120 prefill tiles that reduce K in a single warp."""
+    if config.sm_version != 120 or not config.use_block_scaled_mma:
+        return None
+
+    tuned = _hm.get_heuristics_config(config)
+    invariant = _hm.get_heuristics_config(config, use_batch_invariant=True)
+    # Small output projections benefit from the wider 32-row tile.
+    narrow = (config.shape_n, config.shape_k) == (2048, 4096)
+    tile32 = next(tile for lo, hi, tile in tuned if lo < 32 <= hi)
+    result = []
+    for lo, hi, tile in tuned:
+        if narrow and hi <= 32:
+            tile = tile32
+        if tile["block_shape"][2] == tile["warp_shape"][2] and (narrow or hi > 32):
+            result.append((lo, hi, {**tile, "use_stream_k": False}))
+        else:
+            # The two schedules can have different row boundaries.
+            for start, end, fallback in invariant:
+                if start < hi and lo < end:
+                    result.append((max(lo, start), min(hi, end), fallback))
+    return json.dumps(result)
+
+
 @dataclass(frozen=True)
 class HummingLinearForward:
     """The forward of one Humming linear layer, with its arguments resolved and
@@ -258,6 +285,7 @@ class HummingLinearForward:
     hadamard_block_size: int
     quant_key: QuantKey | None
     scale_layout: ScaleLayout | None
+    tuning_config: str | None = None
 
     def input_quant_key(self) -> QuantKey | None:
         return self.quant_key
@@ -272,6 +300,7 @@ class HummingLinearForward:
         layer_config: "LayerConfig",
         hadamard_block_size: int,
     ) -> "HummingLinearForward":
+        from vllm.config import get_current_vllm_config_or_none
         from vllm.utils.humming import InputQuantizationMode as Mode
         from vllm.utils.humming import dtypes as hd
 
@@ -321,11 +350,30 @@ class HummingLinearForward:
             set_kernel_parameter(
                 layer, "input_global_scale_inv", scale2.reshape(()).reciprocal()
             )
+        config = get_current_vllm_config_or_none()
+        invariant = envs.VLLM_BATCH_INVARIANT
+        tuning_config = None
+        if (
+            not invariant
+            and config is not None
+            and config.kernel_config.humming_mxfp8_batch_invariant
+            and layer_config.b_dtype == hd.float8e4m3
+            and layer_config.bs_dtype == hd.float8e8m0
+            and layer_config.weight_scale_group_size == 32
+        ):
+            invariant = True
+            tuning_config = _invariant_mxfp8_tuning(layer_config)
+            logger.info_once(
+                "Using batch-invariant Humming for dense MXFP8 weights "
+                "(SM120 tuning: %s).",
+                tuning_config is not None,
+            )
+
         fwd = cls(
             layer_config=layer_config,
             compute_config=json.dumps(
                 {
-                    "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+                    "use_batch_invariant": invariant,
                     "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
                     "gemm_type": "dense",
                 }
@@ -338,6 +386,7 @@ class HummingLinearForward:
             hadamard_block_size=hadamard_block_size,
             quant_key=quant_key,
             scale_layout=scale_layout,
+            tuning_config=tuning_config,
         )
         expose_input_quant_key(layer, fwd)
         # Read by maybe_humming_act_quant to quantize this layer's input early.
@@ -377,6 +426,7 @@ class HummingLinearForward:
             hadamard_block_size=self.hadamard_block_size,
             locks=self.locks,
             compute_config=self.compute_config,
+            tuning_config=self.tuning_config,
             **self.tensors,
         )
         return output.view(*orig_shape[:-1], output.size(-1))
