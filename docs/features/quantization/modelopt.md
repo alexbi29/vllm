@@ -290,6 +290,12 @@ The following kernel options also default off:
   and response length between identical requests. At TP2 the selected pairs
   reduce full-wrapper MoE time by 7-43% versus default dispatch on SM120 at
   450 W and match its output exactly on the screened inputs.
+- `qwen4_exp_sm120_stable_qsa` orders selected sparse attention blocks by
+  logical ID on Qwen4 MoE and its MTP draft at SM120 TP1 with 512 blocks
+  of four tokens. At a zero cutoff lower block IDs win. Positive ties can
+  still vary. Ordering can change floating-point reductions and outputs.
+  The NVIDIA indexer computes rotary products in FP32 in both modes,
+  retaining the original RMSNorm rounding and output dtype.
 - `qwen4_exp_sm120_qsa_prefill` selects a one-split, 32-key QSA tile for BF16
   prefills with two local KV heads and at least 2048 rows (TP1 for
   Qwen3.8-Flash-Next; with TP2 each rank has one KV head and the option has no

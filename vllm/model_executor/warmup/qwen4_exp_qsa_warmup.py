@@ -60,8 +60,15 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         max_decode_query_len=runner.decode_query_len,
         max_num_reqs=runner.max_num_reqs,
         max_num_batched_tokens=runner.max_num_tokens,
+        stable_zero_ties=indexer.stable_block_order,
     )
-    logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
+    logger.info(
+        "Warmed up Qwen4Exp QSA decode kernels: %s. Index dtype=%s, "
+        "stable block order and zero ties=%s.",
+        profiles,
+        k_cache.dtype,
+        indexer.stable_block_order,
+    )
 
     # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
     block_topk = indexer.block_topk

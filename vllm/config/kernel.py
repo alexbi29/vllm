@@ -513,6 +513,9 @@ class KernelConfig:
     deterministic FP32 reduction. Measured for Qwen3.8-Flash-Next and
     Qwen4-35B-A3B experts at TP1 and TP2."""
 
+    qwen4_exp_sm120_stable_qsa: bool = False
+    """Order Qwen4 sparse blocks and break zero-score ties by logical ID."""
+
     qwen4_exp_sm120_qsa_prefill: bool = False
     """Use measured one-split QSA prefills for BF16 and FP8 KV caches on SM120."""
 
@@ -851,6 +854,8 @@ class KernelConfig:
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
         }
+        if not self.qwen4_exp_sm120_stable_qsa:
+            ignored_factors.add("qwen4_exp_sm120_stable_qsa")
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
         if include_ir_impls:
