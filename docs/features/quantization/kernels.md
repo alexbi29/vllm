@@ -79,3 +79,21 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+## Batch-invariant Humming projections
+
+To use Humming's batch-invariant GEMM plan just for dense MXFP8 layers,
+select Humming for MXFP8 and enable the option in the same kernel config.
+
+```bash
+vllm serve <model> \
+  --kernel-config '{"linear_backend_per_quant":{"mxfp8":"humming"},"humming_mxfp8_batch_invariant":true}'
+```
+
+This option defaults to false. It applies to Humming linear layers with E4M3
+weights and an E8M0 scale per 32 weights. It leaves MoE and attention kernels
+unchanged. On SM120 with block-scaled MMA it reuses tuned tiles when one
+warp handles each K reduction, with Stream-K disabled. Other devices use
+Humming's invariant plan. Stable projections can cost throughput and do
+not guarantee repeatable generation. `VLLM_BATCH_INVARIANT=1` still selects
+the global mode without the local override.

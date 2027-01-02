@@ -584,6 +584,11 @@ class KernelConfig:
     using the padded batch size for full CUDA graphs.
     """
 
+    humming_mxfp8_batch_invariant: bool = False
+    """Use Humming's batch-invariant GEMM plan for dense MXFP8 weights.
+    This leaves MoE, other weight formats and global batch invariance alone.
+    """
+
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
     """Backend for the DSA sparse indexer top-k kernel. Available options:
 
@@ -763,6 +768,8 @@ class KernelConfig:
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
         }
+        if not self.humming_mxfp8_batch_invariant:
+            ignored_factors.add("humming_mxfp8_batch_invariant")
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
         if include_ir_impls:
